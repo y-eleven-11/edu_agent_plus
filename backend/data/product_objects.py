@@ -117,6 +117,45 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_documents_owner_updated
 CREATE INDEX IF NOT EXISTS idx_knowledge_documents_scope
   ON knowledge_documents(owner_user_id, course_id, chapter_id, knowledge_point_id);
 
+CREATE TABLE IF NOT EXISTS teaching_assignments (
+  id                 TEXT PRIMARY KEY,
+  owner_user_id      TEXT NOT NULL,
+  title              TEXT NOT NULL,
+  subject            TEXT NOT NULL DEFAULT 'Python',
+  question           TEXT NOT NULL,
+  standard_answer    TEXT NOT NULL DEFAULT '',
+  knowledge_point_id TEXT,
+  due_at             TEXT NOT NULL DEFAULT '',
+  status             TEXT NOT NULL DEFAULT 'draft'
+                     CHECK (status IN ('draft', 'published', 'grading', 'completed')),
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_teaching_assignments_owner_updated
+  ON teaching_assignments(owner_user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assignment_submissions (
+  id                 TEXT PRIMARY KEY,
+  owner_user_id      TEXT NOT NULL,
+  assignment_id      TEXT NOT NULL,
+  student_name       TEXT NOT NULL,
+  student_identifier TEXT NOT NULL DEFAULT '',
+  answer             TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending', 'graded', 'review_required', 'reviewed')),
+  total_score        INTEGER,
+  confidence         REAL,
+  feedback           TEXT NOT NULL DEFAULT '',
+  rubric_json        TEXT NOT NULL DEFAULT '[]',
+  suggestions_json   TEXT NOT NULL DEFAULT '[]',
+  review_feedback    TEXT NOT NULL DEFAULT '',
+  reviewed_at        TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assignment_submissions_assignment
+  ON assignment_submissions(owner_user_id, assignment_id, status, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS submissions (
   id               TEXT PRIMARY KEY,
   owner_user_id    TEXT NOT NULL,
@@ -1037,6 +1076,308 @@ async def get_knowledge_context(owner_user_id: str, knowledge_point_id: str | No
         text = row.get("summary") or row.get("content") or ""
         parts.append(f"【{row.get('title')}】\n{text[:2000]}")
     return "\n\n".join(parts)
+
+
+async def create_teaching_assignment(
+    *,
+    owner_user_id: str,
+    title: str,
+    subject: str,
+    question: str,
+    standard_answer: str = "",
+    knowledge_point_id: str | None = None,
+    due_at: str = "",
+    status: str = "draft",
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("assign")
+    await conn.execute(
+        """
+        INSERT INTO teaching_assignments(
+          id, owner_user_id, title, subject, question, standard_answer,
+          knowledge_point_id, due_at, status, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, title, subject, question, standard_answer, knowledge_point_id, due_at, status, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_teaching_assignments(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    status: str | None = None,
+    knowledge_point_id: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    where = ["ta.owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["ta.title", "ta.subject", "ta.question"], keyword)
+    if status:
+        where.append("ta.status = ?")
+        params.append(status)
+    if knowledge_point_id:
+        where.append("ta.knowledge_point_id = ?")
+        params.append(knowledge_point_id)
+    params.append(limit)
+    rows = await _fetch_all(
+        f"""
+        SELECT ta.*, kp.title AS knowledge_point_title,
+               COUNT(s.id) AS submission_count,
+               SUM(CASE WHEN s.status IN ('graded', 'review_required', 'reviewed') THEN 1 ELSE 0 END) AS graded_count,
+               AVG(CASE WHEN s.total_score IS NOT NULL THEN s.total_score END) AS average_score
+        FROM teaching_assignments ta
+        LEFT JOIN knowledge_points kp ON kp.id = ta.knowledge_point_id
+        LEFT JOIN assignment_submissions s ON s.assignment_id = ta.id AND s.owner_user_id = ta.owner_user_id
+        WHERE {' AND '.join(where)}
+        GROUP BY ta.id
+        ORDER BY ta.updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+    for row in rows:
+        row["submission_count"] = row.get("submission_count") or 0
+        row["graded_count"] = row.get("graded_count") or 0
+        row["average_score"] = round(row["average_score"], 1) if row.get("average_score") is not None else None
+    return rows
+
+
+async def get_teaching_assignment(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        """
+        SELECT ta.*, kp.title AS knowledge_point_title
+        FROM teaching_assignments ta
+        LEFT JOIN knowledge_points kp ON kp.id = ta.knowledge_point_id
+        WHERE ta.owner_user_id = ? AND ta.id = ?
+        """,
+        (owner_user_id, item_id),
+    )
+    return rows[0] if rows else None
+
+
+async def update_teaching_assignment(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    question: str | None = None,
+    standard_answer: str | None = None,
+    knowledge_point_id: str | None = None,
+    due_at: str | None = None,
+    status: str | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("title", title),
+        ("subject", subject),
+        ("question", question),
+        ("standard_answer", standard_answer),
+        ("knowledge_point_id", knowledge_point_id),
+        ("due_at", due_at),
+        ("status", status),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if not fields:
+        return await get_teaching_assignment(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE teaching_assignments SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_teaching_assignment(owner_user_id, item_id)
+
+
+async def delete_teaching_assignment(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    await conn.execute(
+        "DELETE FROM assignment_submissions WHERE owner_user_id = ? AND assignment_id = ?",
+        (owner_user_id, item_id),
+    )
+    cur = await conn.execute(
+        "DELETE FROM teaching_assignments WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def import_assignment_submissions(
+    *,
+    owner_user_id: str,
+    assignment_id: str,
+    items: list[dict],
+) -> list[dict]:
+    conn = await get_connection()
+    now = _now()
+    saved = []
+    for item in items:
+        item_id = _new_id("asub")
+        student_name = str(item.get("student_name") or item.get("name") or "").strip()
+        answer = str(item.get("answer") or item.get("student_answer") or "").strip()
+        if not student_name or not answer:
+            continue
+        student_identifier = str(item.get("student_identifier") or item.get("student_id") or "").strip()
+        await conn.execute(
+            """
+            INSERT INTO assignment_submissions(
+              id, owner_user_id, assignment_id, student_name, student_identifier,
+              answer, status, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            (item_id, owner_user_id, assignment_id, student_name, student_identifier, answer, "pending", now, now),
+        )
+        saved.append({"id": item_id, "student_name": student_name, "student_identifier": student_identifier, "answer": answer, "status": "pending"})
+    await conn.commit()
+    return saved
+
+
+async def list_assignment_submissions(
+    owner_user_id: str,
+    assignment_id: str,
+    *,
+    status: str | None = None,
+    keyword: str | None = None,
+    limit: int = 500,
+) -> list[dict]:
+    where = ["owner_user_id = ?", "assignment_id = ?"]
+    params: list = [owner_user_id, assignment_id]
+    if status:
+        where.append("status = ?")
+        params.append(status)
+    _append_like_filter(where, params, ["student_name", "student_identifier", "answer", "feedback"], keyword)
+    params.append(limit)
+    rows = await _fetch_all(
+        f"""
+        SELECT * FROM assignment_submissions
+        WHERE {' AND '.join(where)}
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+    for row in rows:
+        row["rubric_items"] = json.loads(row.pop("rubric_json") or "[]")
+        row["suggestions"] = json.loads(row.pop("suggestions_json") or "[]")
+    return rows
+
+
+async def get_assignment_submission(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM assignment_submissions WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["rubric_items"] = json.loads(row.pop("rubric_json") or "[]")
+    row["suggestions"] = json.loads(row.pop("suggestions_json") or "[]")
+    return row
+
+
+async def update_assignment_submission_grade(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    status: str | None = None,
+    total_score: int | None = None,
+    confidence: float | None = None,
+    feedback: str | None = None,
+    rubric_items: list[dict] | None = None,
+    suggestions: list[str] | None = None,
+    review_feedback: str | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("status", status),
+        ("total_score", total_score),
+        ("confidence", confidence),
+        ("feedback", feedback),
+        ("review_feedback", review_feedback),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if rubric_items is not None:
+        fields.append("rubric_json = ?")
+        params.append(_to_json(rubric_items))
+    if suggestions is not None:
+        fields.append("suggestions_json = ?")
+        params.append(_to_json(suggestions))
+    if status == "reviewed":
+        fields.append("reviewed_at = ?")
+        params.append(now)
+    if not fields:
+        return await get_assignment_submission(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE assignment_submissions SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_assignment_submission(owner_user_id, item_id)
+
+
+async def get_assignment_statistics(owner_user_id: str, assignment_id: str) -> dict:
+    rows = await _fetch_all(
+        """
+        SELECT status, total_score, confidence, feedback, suggestions_json
+        FROM assignment_submissions
+        WHERE owner_user_id = ? AND assignment_id = ?
+        """,
+        (owner_user_id, assignment_id),
+    )
+    total = len(rows)
+    graded = [r for r in rows if r.get("total_score") is not None]
+    scores = [float(r["total_score"]) for r in graded]
+    review_required = len([r for r in rows if r.get("status") == "review_required"])
+    passed = len([s for s in scores if s >= 60])
+    buckets = {"0-59": 0, "60-69": 0, "70-79": 0, "80-89": 0, "90-100": 0}
+    for score in scores:
+        if score < 60:
+            buckets["0-59"] += 1
+        elif score < 70:
+            buckets["60-69"] += 1
+        elif score < 80:
+            buckets["70-79"] += 1
+        elif score < 90:
+            buckets["80-89"] += 1
+        else:
+            buckets["90-100"] += 1
+    suggestions: dict[str, int] = {}
+    for row in graded:
+        for item in json.loads(row.get("suggestions_json") or "[]"):
+            key = str(item).strip()
+            if key:
+                suggestions[key] = suggestions.get(key, 0) + 1
+    weak_points = sorted(suggestions.items(), key=lambda x: x[1], reverse=True)[:5]
+    return {
+        "total": total,
+        "graded": len(graded),
+        "pending": total - len(graded),
+        "review_required": review_required,
+        "average_score": round(sum(scores) / len(scores), 1) if scores else None,
+        "max_score": max(scores) if scores else None,
+        "min_score": min(scores) if scores else None,
+        "pass_rate": round(passed / len(scores), 3) if scores else None,
+        "score_buckets": buckets,
+        "weak_points": [{"text": text, "count": count} for text, count in weak_points],
+    }
 
 
 async def save_question_set(

@@ -8,6 +8,7 @@ const routes = [
   { path: '/question', name: 'Question', component: () => import('@/views/QuestionView.vue') },
   { path: '/resources', name: 'Resources', component: () => import('@/views/ResourcesView.vue') },
   { path: '/homework', name: 'Homework', component: () => import('@/views/HomeworkView.vue') },
+  { path: '/assignments', name: 'Assignments', component: () => import('@/views/AssignmentsView.vue') },
   { path: '/course', name: 'Course', component: () => import('@/views/CourseView.vue') },
   { path: '/review', name: 'Review', component: () => import('@/views/ReviewView.vue') },
   { path: '/admin/users', name: 'AdminUsers', component: () => import('@/views/UserManagementView.vue'), meta: { adminOnly: true } },

@@ -192,6 +192,30 @@ class GenerateFromKnowledgeRequest(BaseModel):
     objectives: str = Field(default="")
 
 
+class TeachingAssignmentRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    subject: str = Field(default="Python", min_length=1, max_length=50)
+    question: str = Field(..., min_length=1)
+    standard_answer: str = Field(default="")
+    knowledge_point_id: Optional[str] = None
+    due_at: str = Field(default="")
+    status: str = Field(default="draft", pattern=r"^(draft|published|grading|completed)$")
+
+
+class AssignmentSubmissionImportRequest(BaseModel):
+    items: list[dict] = Field(default_factory=list)
+    csv_text: str = Field(default="")
+
+
+class AssignmentSubmissionReviewRequest(BaseModel):
+    total_score: Optional[int] = Field(None, ge=0, le=100)
+    feedback: Optional[str] = None
+    rubric_items: Optional[list[dict]] = None
+    suggestions: Optional[list[str]] = None
+    review_feedback: str = Field(default="")
+    status: str = Field(default="reviewed", pattern=r"^(graded|review_required|reviewed)$")
+
+
 class ReviewActionRequest(BaseModel):
     """审核操作请求（interrupt续跑）"""
 

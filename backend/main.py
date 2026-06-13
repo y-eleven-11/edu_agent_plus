@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from core.config import settings
 from api.middleware import RateLimitMiddleware, LoggingMiddleware
-from api.routes import auth, admin, chat, question, homework, course, resources
+from api.routes import auth, admin, chat, question, homework, course, resources, assignments
 from rag.setup import init_vectorstore
 from data.conversations import init_db as init_conversations_db
 from data.product_objects import init_db as init_product_db
@@ -75,6 +75,7 @@ app.include_router(question.router)
 app.include_router(homework.router)
 app.include_router(course.router)
 app.include_router(resources.router)
+app.include_router(assignments.router)
 
 
 @app.get("/api/health")

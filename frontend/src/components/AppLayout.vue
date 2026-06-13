@@ -33,6 +33,10 @@
           <el-icon><EditPen /></el-icon>
           <span>作业批改</span>
         </el-menu-item>
+        <el-menu-item index="/assignments">
+          <el-icon><Tickets /></el-icon>
+          <span>教学闭环</span>
+        </el-menu-item>
         <el-menu-item index="/course">
           <el-icon><Reading /></el-icon>
           <span>课程设计</span>
@@ -89,6 +93,7 @@ import {
   Document,
   Collection,
   EditPen,
+  Tickets,
   Reading,
   School,
   ArrowDown,
@@ -109,6 +114,7 @@ const pageTitle = computed(() => {
     '/question': '智能出题',
     '/resources': '资源库',
     '/homework': '作业批改',
+    '/assignments': '教学闭环',
     '/course': '课程设计',
     '/review': '审核中心',
     '/admin/users': '用户管理',
