@@ -1,0 +1,716 @@
+"""
+Product object storage.
+
+This module stores the system's core data objects:
+- users
+- question sets
+- course plans
+- homework submissions
+- review tasks
+
+Legacy teaching-management objects like classes/students/assignments have been removed.
+"""
+
+from __future__ import annotations
+
+import aiosqlite
+import hashlib
+import json
+import os
+import secrets
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from core.config import settings
+
+
+def _resolve_db_path() -> str:
+    checkpoint_path = Path(settings.CHECKPOINT_DB)
+    if not checkpoint_path.is_absolute():
+        backend_dir = Path(__file__).resolve().parents[1]
+        checkpoint_path = backend_dir / checkpoint_path
+    return str(checkpoint_path.parent / "product.db")
+
+
+DB_PATH = _resolve_db_path()
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'teacher'
+                CHECK (role IN ('admin', 'teacher')),
+  full_name     TEXT NOT NULL DEFAULT '',
+  active        INTEGER NOT NULL DEFAULT 1,
+  created_by    TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_role_active
+  ON users(role, active);
+CREATE INDEX IF NOT EXISTS idx_users_updated
+  ON users(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS submissions (
+  id               TEXT PRIMARY KEY,
+  owner_user_id    TEXT NOT NULL,
+  content          TEXT NOT NULL,
+  submitted_at     TEXT,
+  status           TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending', 'graded', 'review_required', 'reviewed')),
+  total_score      INTEGER,
+  confidence       REAL,
+  feedback         TEXT NOT NULL DEFAULT '',
+  rubric_json      TEXT NOT NULL DEFAULT '[]',
+  suggestions_json TEXT NOT NULL DEFAULT '[]',
+  thread_id        TEXT,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_submissions_owner_status
+  ON submissions(owner_user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_thread
+  ON submissions(thread_id);
+
+CREATE TABLE IF NOT EXISTS question_sets (
+  id               TEXT PRIMARY KEY,
+  owner_user_id    TEXT NOT NULL,
+  title            TEXT NOT NULL,
+  subject          TEXT NOT NULL DEFAULT 'Python',
+  topic            TEXT NOT NULL DEFAULT '',
+  difficulty       TEXT NOT NULL DEFAULT 'medium'
+                   CHECK (difficulty IN ('easy', 'medium', 'hard')),
+  question_type    TEXT NOT NULL DEFAULT 'choice',
+  question_count   INTEGER NOT NULL DEFAULT 0,
+  questions_json   TEXT NOT NULL DEFAULT '[]',
+  source_thread_id TEXT,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_question_sets_owner_updated
+  ON question_sets(owner_user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_question_sets_subject_topic
+  ON question_sets(owner_user_id, subject, topic);
+
+CREATE TABLE IF NOT EXISTS course_plans (
+  id                TEXT PRIMARY KEY,
+  owner_user_id     TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  subject           TEXT NOT NULL DEFAULT 'Python',
+  topic             TEXT NOT NULL DEFAULT '',
+  target_audience   TEXT NOT NULL DEFAULT '',
+  duration          TEXT NOT NULL DEFAULT '',
+  objectives_json   TEXT NOT NULL DEFAULT '[]',
+  outline_json      TEXT NOT NULL DEFAULT '[]',
+  materials_json    TEXT NOT NULL DEFAULT '[]',
+  assessment        TEXT NOT NULL DEFAULT '',
+  notes             TEXT NOT NULL DEFAULT '',
+  content           TEXT NOT NULL DEFAULT '',
+  source_thread_id  TEXT,
+  document_filename TEXT NOT NULL DEFAULT '',
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_course_plans_owner_updated
+  ON course_plans(owner_user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_course_plans_subject_topic
+  ON course_plans(owner_user_id, subject, topic);
+
+CREATE TABLE IF NOT EXISTS review_tasks (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  object_type    TEXT NOT NULL
+                 CHECK (object_type IN ('submission', 'exam', 'course_plan', 'question_set')),
+  object_id      TEXT NOT NULL,
+  thread_id      TEXT,
+  reason         TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'approved', 'modified', 'rejected')),
+  score_before   INTEGER,
+  score_after    INTEGER,
+  feedback       TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  reviewed_at    TEXT,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_tasks_owner_status
+  ON review_tasks(owner_user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_review_tasks_object
+  ON review_tasks(object_type, object_id);
+CREATE INDEX IF NOT EXISTS idx_review_tasks_thread
+  ON review_tasks(thread_id);
+"""
+
+DROP_OLD_TABLES = """
+DROP TABLE IF EXISTS assignments;
+DROP TABLE IF EXISTS classes;
+DROP TABLE IF EXISTS students;
+"""
+
+
+_conn: aiosqlite.Connection | None = None
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def _to_json(value) -> str:
+    return json.dumps(value if value is not None else [], ensure_ascii=False)
+
+
+def _hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        120_000,
+    )
+    return salt, digest.hex()
+
+
+def _verify_password(password: str, salt: str, password_hash: str) -> bool:
+    _, digest = _hash_password(password, salt)
+    return secrets.compare_digest(digest, password_hash)
+
+
+async def get_connection() -> aiosqlite.Connection:
+    """Get the shared SQLite connection."""
+    global _conn
+    if _conn is None:
+        await init_db()
+    return _conn
+
+
+async def _fetch_all(sql: str, params: tuple = ()) -> list[dict]:
+    conn = await get_connection()
+    conn.row_factory = aiosqlite.Row
+    cur = await conn.execute(sql, params)
+    rows = await cur.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def init_db() -> None:
+    """Initialize the product database."""
+    global _conn
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    _conn = await aiosqlite.connect(DB_PATH)
+    await _conn.executescript(DROP_OLD_TABLES)
+    await _migrate_legacy_submissions(_conn)
+    await _conn.executescript(SCHEMA)
+    await _seed_default_admin()
+    await _conn.commit()
+
+
+async def _migrate_legacy_submissions(conn: aiosqlite.Connection) -> None:
+    """Rebuild submissions when an old schema still references removed tables."""
+    conn.row_factory = aiosqlite.Row
+    table = await conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'submissions'"
+    )
+    exists = await table.fetchone()
+    if not exists:
+        return
+
+    foreign_keys = await conn.execute("PRAGMA foreign_key_list(submissions)")
+    fk_rows = await foreign_keys.fetchall()
+    references_removed_tables = any(
+        row["table"] in {"students", "assignments"} for row in fk_rows
+    )
+    if not references_removed_tables:
+        return
+
+    await conn.executescript(
+        """
+        ALTER TABLE submissions RENAME TO submissions_legacy;
+
+        CREATE TABLE submissions (
+          id               TEXT PRIMARY KEY,
+          owner_user_id    TEXT NOT NULL,
+          content          TEXT NOT NULL,
+          submitted_at     TEXT,
+          status           TEXT NOT NULL DEFAULT 'pending'
+                           CHECK (status IN ('pending', 'graded', 'review_required', 'reviewed')),
+          total_score      INTEGER,
+          confidence       REAL,
+          feedback         TEXT NOT NULL DEFAULT '',
+          rubric_json      TEXT NOT NULL DEFAULT '[]',
+          suggestions_json TEXT NOT NULL DEFAULT '[]',
+          thread_id        TEXT,
+          created_at       TEXT NOT NULL,
+          updated_at       TEXT NOT NULL
+        );
+
+        INSERT INTO submissions(
+          id, owner_user_id, content, submitted_at, status, total_score,
+          confidence, feedback, rubric_json, suggestions_json, thread_id,
+          created_at, updated_at
+        )
+        SELECT
+          id, owner_user_id, content, submitted_at, status, total_score,
+          confidence, feedback, rubric_json, suggestions_json, thread_id,
+          created_at, updated_at
+        FROM submissions_legacy;
+
+        DROP TABLE submissions_legacy;
+
+        CREATE INDEX IF NOT EXISTS idx_submissions_owner_status
+          ON submissions(owner_user_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_submissions_thread
+          ON submissions(thread_id);
+        """
+    )
+
+
+async def _seed_default_admin() -> None:
+    existing = await _fetch_all("SELECT id FROM users WHERE username = 'admin' LIMIT 1")
+    if existing:
+        return
+    await create_user(
+        username="admin",
+        password="admin123",
+        role="admin",
+        full_name="超级管理员",
+        active=True,
+        created_by=None,
+        force_id="00000000-0000-0000-0000-000000000001",
+    )
+
+
+async def create_user(
+    *,
+    username: str,
+    password: str,
+    role: str = "teacher",
+    full_name: str = "",
+    active: bool = True,
+    created_by: str | None = None,
+    force_id: str | None = None,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    user_id = force_id or str(uuid.uuid4())
+    salt, password_hash = _hash_password(password)
+    await conn.execute(
+        """
+        INSERT INTO users(
+          id, username, password_hash, password_salt, role, full_name,
+          active, created_by, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            user_id,
+            username,
+            password_hash,
+            salt,
+            role,
+            full_name,
+            1 if active else 0,
+            created_by,
+            now,
+            now,
+        ),
+    )
+    await conn.commit()
+    return user_id
+
+
+async def get_user_by_id(user_id: str) -> dict | None:
+    rows = await _fetch_all("SELECT * FROM users WHERE id = ? LIMIT 1", (user_id,))
+    return rows[0] if rows else None
+
+
+async def get_user_by_username(username: str) -> dict | None:
+    rows = await _fetch_all("SELECT * FROM users WHERE username = ? LIMIT 1", (username,))
+    return rows[0] if rows else None
+
+
+async def verify_user_credentials(username: str, password: str) -> dict | None:
+    user = await get_user_by_username(username)
+    if not user or not user.get("active"):
+        return None
+    if not _verify_password(password, user["password_salt"], user["password_hash"]):
+        return None
+    return user
+
+
+async def list_users(*, role: str | None = None, active: int | None = None, limit: int = 100) -> list[dict]:
+    where = []
+    params: list = []
+    if role:
+        where.append("role = ?")
+        params.append(role)
+    if active is not None:
+        where.append("active = ?")
+        params.append(1 if active else 0)
+
+    sql = """
+        SELECT id, username, role, full_name, active, created_by, created_at, updated_at
+        FROM users
+    """
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY updated_at DESC LIMIT ?"
+    params.append(limit)
+    return await _fetch_all(sql, tuple(params))
+
+
+async def update_user(
+    user_id: str,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    role: str | None = None,
+    full_name: str | None = None,
+    active: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    if username is not None:
+        fields.append("username = ?")
+        params.append(username)
+    if password is not None:
+        salt, password_hash = _hash_password(password)
+        fields.append("password_salt = ?")
+        params.append(salt)
+        fields.append("password_hash = ?")
+        params.append(password_hash)
+    if role is not None:
+        fields.append("role = ?")
+        params.append(role)
+    if full_name is not None:
+        fields.append("full_name = ?")
+        params.append(full_name)
+    if active is not None:
+        fields.append("active = ?")
+        params.append(1 if active else 0)
+    fields.append("updated_at = ?")
+    params.append(now)
+    params.append(user_id)
+    await conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", tuple(params))
+    await conn.commit()
+    return await get_user_by_id(user_id)
+
+
+async def deactivate_user(user_id: str) -> None:
+    conn = await get_connection()
+    now = _now()
+    await conn.execute(
+        "UPDATE users SET active = 0, updated_at = ? WHERE id = ?",
+        (now, user_id),
+    )
+    await conn.commit()
+
+
+async def save_question_set(
+    *,
+    owner_user_id: str,
+    subject: str,
+    topic: str,
+    difficulty: str,
+    question_type: str,
+    questions: list[dict],
+    thread_id: str | None = None,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("qset")
+    title = f"{subject} - {topic or '综合练习'}"
+    await conn.execute(
+        """
+        INSERT INTO question_sets(
+          id, owner_user_id, title, subject, topic, difficulty, question_type,
+          question_count, questions_json, source_thread_id, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            item_id,
+            owner_user_id,
+            title,
+            subject,
+            topic,
+            difficulty,
+            question_type,
+            len(questions),
+            _to_json(questions),
+            thread_id,
+            now,
+            now,
+        ),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_question_sets(owner_user_id: str, limit: int = 50) -> list[dict]:
+    return await _fetch_all(
+        """
+        SELECT id, title, subject, topic, difficulty, question_type, question_count,
+               source_thread_id, created_at, updated_at
+        FROM question_sets
+        WHERE owner_user_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (owner_user_id, limit),
+    )
+
+
+async def get_question_set(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM question_sets WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["questions"] = json.loads(row.pop("questions_json") or "[]")
+    return row
+
+
+async def save_course_plan(
+    *,
+    owner_user_id: str,
+    subject: str,
+    topic: str,
+    target_audience: str,
+    duration: str,
+    plan: dict,
+    content: str,
+    thread_id: str | None = None,
+    document_filename: str = "",
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("plan")
+    await conn.execute(
+        """
+        INSERT INTO course_plans(
+          id, owner_user_id, title, subject, topic, target_audience, duration,
+          objectives_json, outline_json, materials_json, assessment, notes,
+          content, source_thread_id, document_filename, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            item_id,
+            owner_user_id,
+            plan.get("title") or topic or "未命名课程",
+            subject,
+            topic,
+            target_audience,
+            duration,
+            _to_json(plan.get("objectives", [])),
+            _to_json(plan.get("outline", [])),
+            _to_json(plan.get("materials", [])),
+            plan.get("assessment", ""),
+            plan.get("notes", ""),
+            content,
+            thread_id,
+            document_filename,
+            now,
+            now,
+        ),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_course_plans(owner_user_id: str, limit: int = 50) -> list[dict]:
+    return await _fetch_all(
+        """
+        SELECT id, title, subject, topic, target_audience, duration,
+               source_thread_id, created_at, updated_at
+        FROM course_plans
+        WHERE owner_user_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (owner_user_id, limit),
+    )
+
+
+async def get_course_plan(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM course_plans WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["objectives"] = json.loads(row.pop("objectives_json") or "[]")
+    row["outline"] = json.loads(row.pop("outline_json") or "[]")
+    row["materials"] = json.loads(row.pop("materials_json") or "[]")
+    return row
+
+
+async def save_submission(
+    *,
+    owner_user_id: str,
+    content: str,
+    total_score: int,
+    confidence: float,
+    feedback: str,
+    rubric_items: list[dict],
+    suggestions: list[str],
+    thread_id: str | None = None,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("sub")
+    status = "review_required" if confidence < 0.7 else "graded"
+    await conn.execute(
+        """
+        INSERT INTO submissions(
+          id, owner_user_id, content, submitted_at, status, total_score,
+          confidence, feedback, rubric_json, suggestions_json, thread_id,
+          created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            item_id,
+            owner_user_id,
+            content,
+            now,
+            status,
+            total_score,
+            confidence,
+            feedback,
+            _to_json(rubric_items),
+            _to_json(suggestions),
+            thread_id,
+            now,
+            now,
+        ),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_submissions(owner_user_id: str, limit: int = 50) -> list[dict]:
+    return await _fetch_all(
+        """
+        SELECT id, status, total_score, confidence, feedback, thread_id,
+               submitted_at, created_at, updated_at
+        FROM submissions
+        WHERE owner_user_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (owner_user_id, limit),
+    )
+
+
+async def get_submission(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM submissions WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["rubric_items"] = json.loads(row.pop("rubric_json") or "[]")
+    row["suggestions"] = json.loads(row.pop("suggestions_json") or "[]")
+    return row
+
+
+async def create_review_task(
+    *,
+    owner_user_id: str,
+    object_type: str,
+    object_id: str,
+    reason: str,
+    thread_id: str | None = None,
+    score_before: int | None = None,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("review")
+    await conn.execute(
+        """
+        INSERT INTO review_tasks(
+          id, owner_user_id, object_type, object_id, thread_id, reason, status,
+          score_before, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            item_id,
+            owner_user_id,
+            object_type,
+            object_id,
+            thread_id,
+            reason,
+            "pending",
+            score_before,
+            now,
+            now,
+        ),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_review_tasks(
+    owner_user_id: str,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    if status:
+        return await _fetch_all(
+            """
+            SELECT * FROM review_tasks
+            WHERE owner_user_id = ? AND status = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (owner_user_id, status, limit),
+        )
+    return await _fetch_all(
+        """
+        SELECT * FROM review_tasks
+        WHERE owner_user_id = ?
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (owner_user_id, limit),
+    )
+
+
+async def update_review_task_by_thread(
+    *,
+    owner_user_id: str,
+    thread_id: str,
+    status: str,
+    score_after: int | None = None,
+    feedback: str = "",
+) -> None:
+    conn = await get_connection()
+    now = _now()
+    await conn.execute(
+        """
+        UPDATE review_tasks
+        SET status = ?, score_after = ?, feedback = ?, reviewed_at = ?, updated_at = ?
+        WHERE owner_user_id = ? AND thread_id = ? AND status = 'pending'
+        """,
+        (status, score_after, feedback, now, now, owner_user_id, thread_id),
+    )
+    await conn.execute(
+        """
+        UPDATE submissions
+        SET status = 'reviewed', total_score = COALESCE(?, total_score), updated_at = ?
+        WHERE owner_user_id = ? AND thread_id = ?
+        """,
+        (score_after, now, owner_user_id, thread_id),
+    )
+    await conn.commit()
