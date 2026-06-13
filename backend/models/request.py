@@ -22,7 +22,7 @@ class RegisterRequest(BaseModel):
 
     username: str = Field(..., min_length=2, max_length=32, description="用户名")
     password: str = Field(..., min_length=6, max_length=64, description="密码")
-    role: str = Field(default="teacher", pattern=r"^(teacher|admin)$", description="角色")
+    role: str = Field(default="teacher", pattern=r"^(teacher|admin|student)$", description="角色")
     full_name: str = Field(default="", max_length=100, description="姓名")
 
 
@@ -31,7 +31,7 @@ class UserCreateRequest(BaseModel):
 
     username: str = Field(..., min_length=2, max_length=32, description="用户名")
     password: str = Field(..., min_length=6, max_length=64, description="密码")
-    role: str = Field(default="teacher", pattern=r"^(teacher|admin)$", description="角色")
+    role: str = Field(default="teacher", pattern=r"^(teacher|admin|student)$", description="角色")
     full_name: str = Field(default="", max_length=100, description="姓名")
     active: bool = Field(default=True, description="是否启用")
 
@@ -41,7 +41,7 @@ class UserUpdateRequest(BaseModel):
 
     username: Optional[str] = Field(None, min_length=2, max_length=32, description="用户名")
     password: Optional[str] = Field(None, min_length=6, max_length=64, description="密码")
-    role: Optional[str] = Field(None, pattern=r"^(teacher|admin)$", description="角色")
+    role: Optional[str] = Field(None, pattern=r"^(teacher|admin|student)$", description="角色")
     full_name: Optional[str] = Field(None, max_length=100, description="姓名")
     active: Optional[bool] = Field(None, description="是否启用")
 
@@ -214,6 +214,36 @@ class AssignmentSubmissionReviewRequest(BaseModel):
     suggestions: Optional[list[str]] = None
     review_feedback: str = Field(default="")
     status: str = Field(default="reviewed", pattern=r"^(graded|review_required|reviewed)$")
+
+
+class ClassGroupRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    subject: str = Field(default="", max_length=50)
+    grade: str = Field(default="", max_length=50)
+    description: str = Field(default="", max_length=1000)
+    active: Optional[bool] = None
+
+
+class ClassStudentRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: str = Field(default="student123", min_length=6, max_length=64)
+    student_name: str = Field(..., min_length=1, max_length=100)
+    student_identifier: str = Field(default="", max_length=50)
+
+
+class ClassStudentUpdateRequest(BaseModel):
+    student_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    student_identifier: Optional[str] = Field(None, max_length=50)
+    password: Optional[str] = Field(None, min_length=6, max_length=64)
+    active: Optional[bool] = None
+
+
+class PublishAssignmentRequest(BaseModel):
+    assignment_id: str
+
+
+class StudentSubmissionRequest(BaseModel):
+    answer: str = Field(..., min_length=1)
 
 
 class ReviewActionRequest(BaseModel):

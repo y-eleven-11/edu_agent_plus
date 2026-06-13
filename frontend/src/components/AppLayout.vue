@@ -17,31 +17,39 @@
           <el-icon><HomeFilled /></el-icon>
           <span>首页</span>
         </el-menu-item>
-        <el-menu-item index="/chat">
+        <el-menu-item v-if="!isStudent" index="/chat">
           <el-icon><ChatDotRound /></el-icon>
           <span>智能对话</span>
         </el-menu-item>
-        <el-menu-item index="/question">
+        <el-menu-item v-if="!isStudent" index="/question">
           <el-icon><Document /></el-icon>
           <span>智能出题</span>
         </el-menu-item>
-        <el-menu-item index="/resources">
+        <el-menu-item v-if="!isStudent" index="/resources">
           <el-icon><Collection /></el-icon>
           <span>资源库</span>
         </el-menu-item>
-        <el-menu-item index="/homework">
+        <el-menu-item v-if="!isStudent" index="/homework">
           <el-icon><EditPen /></el-icon>
           <span>作业批改</span>
         </el-menu-item>
-        <el-menu-item index="/assignments">
+        <el-menu-item v-if="!isStudent" index="/assignments">
           <el-icon><Tickets /></el-icon>
           <span>教学闭环</span>
         </el-menu-item>
-        <el-menu-item index="/course">
+        <el-menu-item v-if="!isStudent" index="/classrooms">
+          <el-icon><UserFilled /></el-icon>
+          <span>班级协同</span>
+        </el-menu-item>
+        <el-menu-item v-if="isStudent" index="/student-space">
+          <el-icon><Reading /></el-icon>
+          <span>学习空间</span>
+        </el-menu-item>
+        <el-menu-item v-if="!isStudent" index="/course">
           <el-icon><Reading /></el-icon>
           <span>课程设计</span>
         </el-menu-item>
-        <el-menu-item index="/review">
+        <el-menu-item v-if="!isStudent" index="/review">
           <el-icon><WarningFilled /></el-icon>
           <span>审核中心</span>
         </el-menu-item>
@@ -106,6 +114,7 @@ const router = useRouter()
 const userStore = useUserStore()
 
 const isAdmin = computed(() => userStore.userInfo?.role === 'admin')
+const isStudent = computed(() => userStore.userInfo?.role === 'student')
 
 const pageTitle = computed(() => {
   const titles = {
@@ -115,6 +124,8 @@ const pageTitle = computed(() => {
     '/resources': '资源库',
     '/homework': '作业批改',
     '/assignments': '教学闭环',
+    '/classrooms': '班级协同',
+    '/student-space': '学习空间',
     '/course': '课程设计',
     '/review': '审核中心',
     '/admin/users': '用户管理',

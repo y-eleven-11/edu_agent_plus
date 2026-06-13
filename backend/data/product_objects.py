@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
   role          TEXT NOT NULL DEFAULT 'teacher'
-                CHECK (role IN ('admin', 'teacher')),
+                CHECK (role IN ('admin', 'teacher', 'student')),
   full_name     TEXT NOT NULL DEFAULT '',
   active        INTEGER NOT NULL DEFAULT 1,
   created_by    TEXT,
@@ -155,6 +155,51 @@ CREATE TABLE IF NOT EXISTS assignment_submissions (
 );
 CREATE INDEX IF NOT EXISTS idx_assignment_submissions_assignment
   ON assignment_submissions(owner_user_id, assignment_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS class_groups (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  subject        TEXT NOT NULL DEFAULT '',
+  grade          TEXT NOT NULL DEFAULT '',
+  description    TEXT NOT NULL DEFAULT '',
+  invite_code    TEXT NOT NULL DEFAULT '',
+  active         INTEGER NOT NULL DEFAULT 1,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_class_groups_owner_updated
+  ON class_groups(owner_user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS class_students (
+  id                  TEXT PRIMARY KEY,
+  owner_user_id       TEXT NOT NULL,
+  class_id            TEXT NOT NULL,
+  user_id             TEXT NOT NULL,
+  student_name        TEXT NOT NULL,
+  student_identifier  TEXT NOT NULL DEFAULT '',
+  username            TEXT NOT NULL,
+  active              INTEGER NOT NULL DEFAULT 1,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_class_students_class
+  ON class_students(owner_user_id, class_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_class_students_user
+  ON class_students(user_id, active);
+
+CREATE TABLE IF NOT EXISTS class_assignment_links (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  class_id       TEXT NOT NULL,
+  assignment_id  TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_class_assignment_unique
+  ON class_assignment_links(owner_user_id, class_id, assignment_id);
+CREATE INDEX IF NOT EXISTS idx_class_assignment_assignment
+  ON class_assignment_links(owner_user_id, assignment_id);
 
 CREATE TABLE IF NOT EXISTS submissions (
   id               TEXT PRIMARY KEY,
@@ -316,6 +361,7 @@ async def init_db() -> None:
     _conn = await aiosqlite.connect(DB_PATH)
     await _conn.executescript(DROP_OLD_TABLES)
     await _migrate_legacy_submissions(_conn)
+    await _migrate_users_for_student_role(_conn)
     await _conn.executescript(SCHEMA)
     await _ensure_product_columns(_conn)
     await _seed_default_admin()
@@ -350,6 +396,53 @@ async def _ensure_product_columns(conn: aiosqlite.Connection) -> None:
     await _ensure_column(conn, "question_sets", "knowledge_point_id", "TEXT")
     await _ensure_column(conn, "course_plans", "favorite", "INTEGER NOT NULL DEFAULT 0")
     await _ensure_column(conn, "course_plans", "knowledge_point_id", "TEXT")
+    await _ensure_column(conn, "assignment_submissions", "student_user_id", "TEXT")
+    await _ensure_column(conn, "assignment_submissions", "class_id", "TEXT")
+
+
+async def _migrate_users_for_student_role(conn: aiosqlite.Connection) -> None:
+    """Rebuild users when an old CHECK constraint only allows admin/teacher."""
+    conn.row_factory = aiosqlite.Row
+    cur = await conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    row = await cur.fetchone()
+    if not row or "'student'" in (row["sql"] or ""):
+        return
+
+    await conn.executescript(
+        """
+        ALTER TABLE users RENAME TO users_legacy_role;
+
+        CREATE TABLE users (
+          id            TEXT PRIMARY KEY,
+          username      TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          password_salt TEXT NOT NULL,
+          role          TEXT NOT NULL DEFAULT 'teacher'
+                        CHECK (role IN ('admin', 'teacher', 'student')),
+          full_name     TEXT NOT NULL DEFAULT '',
+          active        INTEGER NOT NULL DEFAULT 1,
+          created_by    TEXT,
+          created_at    TEXT NOT NULL,
+          updated_at    TEXT NOT NULL
+        );
+
+        INSERT INTO users(
+          id, username, password_hash, password_salt, role, full_name,
+          active, created_by, created_at, updated_at
+        )
+        SELECT
+          id, username, password_hash, password_salt, role, full_name,
+          active, created_by, created_at, updated_at
+        FROM users_legacy_role;
+
+        DROP TABLE users_legacy_role;
+
+        CREATE INDEX IF NOT EXISTS idx_users_role_active
+          ON users(role, active);
+        CREATE INDEX IF NOT EXISTS idx_users_updated
+          ON users(updated_at DESC);
+        """
+    )
 
 
 async def _migrate_legacy_submissions(conn: aiosqlite.Connection) -> None:
@@ -1378,6 +1471,433 @@ async def get_assignment_statistics(owner_user_id: str, assignment_id: str) -> d
         "score_buckets": buckets,
         "weak_points": [{"text": text, "count": count} for text, count in weak_points],
     }
+
+
+async def create_class_group(
+    *,
+    owner_user_id: str,
+    name: str,
+    subject: str = "",
+    grade: str = "",
+    description: str = "",
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("class")
+    invite_code = secrets.token_hex(3).upper()
+    await conn.execute(
+        """
+        INSERT INTO class_groups(
+          id, owner_user_id, name, subject, grade, description,
+          invite_code, active, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, name, subject, grade, description, invite_code, 1, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_class_groups(owner_user_id: str, *, keyword: str | None = None, active: int | None = None) -> list[dict]:
+    where = ["cg.owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["cg.name", "cg.subject", "cg.grade", "cg.description"], keyword)
+    if active is not None:
+        where.append("cg.active = ?")
+        params.append(1 if active else 0)
+    rows = await _fetch_all(
+        f"""
+        SELECT cg.*,
+               COUNT(DISTINCT cs.id) AS student_count,
+               COUNT(DISTINCT cal.assignment_id) AS assignment_count
+        FROM class_groups cg
+        LEFT JOIN class_students cs ON cs.class_id = cg.id AND cs.owner_user_id = cg.owner_user_id AND cs.active = 1
+        LEFT JOIN class_assignment_links cal ON cal.class_id = cg.id AND cal.owner_user_id = cg.owner_user_id
+        WHERE {' AND '.join(where)}
+        GROUP BY cg.id
+        ORDER BY cg.updated_at DESC
+        """,
+        tuple(params),
+    )
+    for row in rows:
+        row["active"] = bool(row.get("active", 1))
+        row["student_count"] = row.get("student_count") or 0
+        row["assignment_count"] = row.get("assignment_count") or 0
+    return rows
+
+
+async def get_class_group(owner_user_id: str, class_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM class_groups WHERE owner_user_id = ? AND id = ? LIMIT 1",
+        (owner_user_id, class_id),
+    )
+    if not rows:
+        return None
+    rows[0]["active"] = bool(rows[0].get("active", 1))
+    return rows[0]
+
+
+async def update_class_group(
+    owner_user_id: str,
+    class_id: str,
+    *,
+    name: str | None = None,
+    subject: str | None = None,
+    grade: str | None = None,
+    description: str | None = None,
+    active: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("name", name),
+        ("subject", subject),
+        ("grade", grade),
+        ("description", description),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if active is not None:
+        fields.append("active = ?")
+        params.append(1 if active else 0)
+    if not fields:
+        return await get_class_group(owner_user_id, class_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, class_id])
+    await conn.execute(
+        f"UPDATE class_groups SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_class_group(owner_user_id, class_id)
+
+
+async def delete_class_group(owner_user_id: str, class_id: str) -> bool:
+    conn = await get_connection()
+    students = await list_class_students(owner_user_id, class_id)
+    now = _now()
+    for student in students:
+        await conn.execute(
+            "UPDATE users SET active = 0, updated_at = ? WHERE id = ?",
+            (now, student["user_id"]),
+        )
+    await conn.execute("DELETE FROM class_assignment_links WHERE owner_user_id = ? AND class_id = ?", (owner_user_id, class_id))
+    await conn.execute("DELETE FROM class_students WHERE owner_user_id = ? AND class_id = ?", (owner_user_id, class_id))
+    cur = await conn.execute("DELETE FROM class_groups WHERE owner_user_id = ? AND id = ?", (owner_user_id, class_id))
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def add_class_student(
+    *,
+    owner_user_id: str,
+    class_id: str,
+    username: str,
+    password: str,
+    student_name: str,
+    student_identifier: str = "",
+) -> dict:
+    user_id = await create_user(
+        username=username,
+        password=password,
+        role="student",
+        full_name=student_name,
+        active=True,
+        created_by=owner_user_id,
+    )
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("cstu")
+    await conn.execute(
+        """
+        INSERT INTO class_students(
+          id, owner_user_id, class_id, user_id, student_name,
+          student_identifier, username, active, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, class_id, user_id, student_name, student_identifier, username, 1, now, now),
+    )
+    await conn.commit()
+    return await get_class_student(owner_user_id, item_id)
+
+
+async def list_class_students(owner_user_id: str, class_id: str, *, keyword: str | None = None) -> list[dict]:
+    where = ["cs.owner_user_id = ?", "cs.class_id = ?"]
+    params: list = [owner_user_id, class_id]
+    _append_like_filter(where, params, ["cs.student_name", "cs.student_identifier", "cs.username"], keyword)
+    return await _fetch_all(
+        f"""
+        SELECT cs.*, u.active AS user_active
+        FROM class_students cs
+        LEFT JOIN users u ON u.id = cs.user_id
+        WHERE {' AND '.join(where)}
+        ORDER BY cs.updated_at DESC
+        """,
+        tuple(params),
+    )
+
+
+async def get_class_student(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        """
+        SELECT cs.*, u.active AS user_active
+        FROM class_students cs
+        LEFT JOIN users u ON u.id = cs.user_id
+        WHERE cs.owner_user_id = ? AND cs.id = ?
+        LIMIT 1
+        """,
+        (owner_user_id, item_id),
+    )
+    return rows[0] if rows else None
+
+
+async def get_student_profile(user_id: str) -> dict | None:
+    rows = await _fetch_all(
+        """
+        SELECT cs.*, cg.name AS class_name, cg.subject AS class_subject,
+               cg.grade AS class_grade, cg.owner_user_id AS teacher_user_id
+        FROM class_students cs
+        LEFT JOIN class_groups cg ON cg.id = cs.class_id AND cg.owner_user_id = cs.owner_user_id
+        WHERE cs.user_id = ? AND cs.active = 1
+        ORDER BY cs.updated_at DESC
+        LIMIT 1
+        """,
+        (user_id,),
+    )
+    return rows[0] if rows else None
+
+
+async def update_class_student(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    student_name: str | None = None,
+    student_identifier: str | None = None,
+    password: str | None = None,
+    active: bool | None = None,
+) -> dict | None:
+    current = await get_class_student(owner_user_id, item_id)
+    if not current:
+        return None
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    if student_name is not None:
+        fields.append("student_name = ?")
+        params.append(student_name)
+        await update_user(current["user_id"], full_name=student_name)
+    if student_identifier is not None:
+        fields.append("student_identifier = ?")
+        params.append(student_identifier)
+    if active is not None:
+        fields.append("active = ?")
+        params.append(1 if active else 0)
+        await update_user(current["user_id"], active=active)
+    if password:
+        await update_user(current["user_id"], password=password)
+    if fields:
+        fields.append("updated_at = ?")
+        params.extend([now, owner_user_id, item_id])
+        await conn.execute(
+            f"UPDATE class_students SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+            tuple(params),
+        )
+        await conn.commit()
+    return await get_class_student(owner_user_id, item_id)
+
+
+async def link_assignment_to_class(owner_user_id: str, class_id: str, assignment_id: str) -> dict:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("alink")
+    await conn.execute(
+        """
+        INSERT OR IGNORE INTO class_assignment_links(
+          id, owner_user_id, class_id, assignment_id, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, class_id, assignment_id, now, now),
+    )
+    await conn.execute(
+        "UPDATE teaching_assignments SET status = 'published', updated_at = ? WHERE owner_user_id = ? AND id = ?",
+        (now, owner_user_id, assignment_id),
+    )
+    await conn.commit()
+    return {"class_id": class_id, "assignment_id": assignment_id}
+
+
+async def list_class_assignments(owner_user_id: str, class_id: str) -> list[dict]:
+    rows = await _fetch_all(
+        """
+        SELECT ta.*, kp.title AS knowledge_point_title,
+               COUNT(s.id) AS submission_count,
+               SUM(CASE WHEN s.total_score IS NOT NULL THEN 1 ELSE 0 END) AS graded_count,
+               AVG(CASE WHEN s.total_score IS NOT NULL THEN s.total_score END) AS average_score
+        FROM class_assignment_links cal
+        JOIN teaching_assignments ta ON ta.id = cal.assignment_id AND ta.owner_user_id = cal.owner_user_id
+        LEFT JOIN knowledge_points kp ON kp.id = ta.knowledge_point_id
+        LEFT JOIN assignment_submissions s ON s.assignment_id = ta.id AND s.owner_user_id = ta.owner_user_id AND s.class_id = cal.class_id
+        WHERE cal.owner_user_id = ? AND cal.class_id = ?
+        GROUP BY ta.id
+        ORDER BY cal.updated_at DESC
+        """,
+        (owner_user_id, class_id),
+    )
+    for row in rows:
+        row["submission_count"] = row.get("submission_count") or 0
+        row["graded_count"] = row.get("graded_count") or 0
+        row["average_score"] = round(row["average_score"], 1) if row.get("average_score") is not None else None
+    return rows
+
+
+async def list_student_assignments(student_user_id: str) -> list[dict]:
+    profile = await get_student_profile(student_user_id)
+    if not profile:
+        return []
+    rows = await _fetch_all(
+        """
+        SELECT ta.*, cg.name AS class_name, cg.id AS class_id,
+               s.id AS submission_id, s.status AS submission_status,
+               s.total_score, s.feedback, s.review_feedback, s.updated_at AS submitted_updated_at
+        FROM class_assignment_links cal
+        JOIN class_groups cg ON cg.id = cal.class_id AND cg.owner_user_id = cal.owner_user_id
+        JOIN teaching_assignments ta ON ta.id = cal.assignment_id AND ta.owner_user_id = cal.owner_user_id
+        LEFT JOIN assignment_submissions s
+          ON s.assignment_id = ta.id
+         AND s.owner_user_id = ta.owner_user_id
+         AND s.student_user_id = ?
+        WHERE cal.owner_user_id = ? AND cal.class_id = ? AND ta.status IN ('published', 'grading', 'completed')
+        ORDER BY ta.updated_at DESC
+        """,
+        (student_user_id, profile["owner_user_id"], profile["class_id"]),
+    )
+    return rows
+
+
+async def upsert_student_assignment_submission(
+    *,
+    student_user_id: str,
+    assignment_id: str,
+    answer: str,
+) -> dict | None:
+    profile = await get_student_profile(student_user_id)
+    if not profile:
+        return None
+    assignment = await get_teaching_assignment(profile["owner_user_id"], assignment_id)
+    if not assignment:
+        return None
+    linked = await _fetch_all(
+        """
+        SELECT id FROM class_assignment_links
+        WHERE owner_user_id = ? AND class_id = ? AND assignment_id = ?
+        LIMIT 1
+        """,
+        (profile["owner_user_id"], profile["class_id"], assignment_id),
+    )
+    if not linked:
+        return None
+    rows = await _fetch_all(
+        """
+        SELECT id FROM assignment_submissions
+        WHERE owner_user_id = ? AND assignment_id = ? AND student_user_id = ?
+        LIMIT 1
+        """,
+        (profile["owner_user_id"], assignment_id, student_user_id),
+    )
+    conn = await get_connection()
+    now = _now()
+    if rows:
+        item_id = rows[0]["id"]
+        await conn.execute(
+            """
+            UPDATE assignment_submissions
+            SET answer = ?, status = 'pending', total_score = NULL, confidence = NULL,
+                feedback = '', rubric_json = '[]', suggestions_json = '[]',
+                review_feedback = '', reviewed_at = NULL, updated_at = ?
+            WHERE owner_user_id = ? AND id = ?
+            """,
+            (answer, now, profile["owner_user_id"], item_id),
+        )
+    else:
+        item_id = _new_id("asub")
+        await conn.execute(
+            """
+            INSERT INTO assignment_submissions(
+              id, owner_user_id, assignment_id, student_user_id, class_id,
+              student_name, student_identifier, answer, status, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                item_id,
+                profile["owner_user_id"],
+                assignment_id,
+                student_user_id,
+                profile["class_id"],
+                profile["student_name"],
+                profile.get("student_identifier", ""),
+                answer,
+                "pending",
+                now,
+                now,
+            ),
+        )
+    await conn.commit()
+    return await get_assignment_submission(profile["owner_user_id"], item_id)
+
+
+async def list_student_submissions(student_user_id: str) -> list[dict]:
+    rows = await _fetch_all(
+        """
+        SELECT s.*, ta.title AS assignment_title, ta.subject, ta.question,
+               ta.standard_answer, cg.name AS class_name
+        FROM assignment_submissions s
+        JOIN teaching_assignments ta ON ta.id = s.assignment_id AND ta.owner_user_id = s.owner_user_id
+        LEFT JOIN class_groups cg ON cg.id = s.class_id AND cg.owner_user_id = s.owner_user_id
+        WHERE s.student_user_id = ?
+        ORDER BY s.updated_at DESC
+        """,
+        (student_user_id,),
+    )
+    for row in rows:
+        row["rubric_items"] = json.loads(row.pop("rubric_json") or "[]")
+        row["suggestions"] = json.loads(row.pop("suggestions_json") or "[]")
+    return rows
+
+
+async def get_student_recommendations(student_user_id: str) -> list[dict]:
+    rows = await list_student_submissions(student_user_id)
+    graded = [row for row in rows if row.get("total_score") is not None]
+    weak = [row for row in graded if float(row.get("total_score") or 0) < 80]
+    source = weak[:5] or graded[:3]
+    recommendations = []
+    for idx, row in enumerate(source):
+        suggestions = row.get("suggestions") or []
+        target = suggestions[0] if suggestions else row.get("assignment_title") or row.get("subject")
+        recommendations.append(
+            {
+                "title": f"补救练习 {idx + 1}: {target}",
+                "assignment_title": row.get("assignment_title"),
+                "score": row.get("total_score"),
+                "target": target,
+                "prompt": f"围绕《{row.get('assignment_title')}》中的薄弱点「{target}」完成 3 道基础题和 1 道提升题。",
+            }
+        )
+    if not recommendations:
+        profile = await get_student_profile(student_user_id)
+        recommendations.append(
+            {
+                "title": "今日基础巩固",
+                "assignment_title": "",
+                "score": None,
+                "target": profile.get("class_subject", "课程基础") if profile else "课程基础",
+                "prompt": "选择一份已发布作业完成提交，系统会根据批改结果生成更精准的练习建议。",
+            }
+        )
+    return recommendations
 
 
 async def save_question_set(

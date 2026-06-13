@@ -9,6 +9,8 @@ const routes = [
   { path: '/resources', name: 'Resources', component: () => import('@/views/ResourcesView.vue') },
   { path: '/homework', name: 'Homework', component: () => import('@/views/HomeworkView.vue') },
   { path: '/assignments', name: 'Assignments', component: () => import('@/views/AssignmentsView.vue') },
+  { path: '/classrooms', name: 'Classrooms', component: () => import('@/views/ClassroomsView.vue'), meta: { teacherOnly: true } },
+  { path: '/student-space', name: 'StudentSpace', component: () => import('@/views/StudentSpaceView.vue'), meta: { studentOnly: true } },
   { path: '/course', name: 'Course', component: () => import('@/views/CourseView.vue') },
   { path: '/review', name: 'Review', component: () => import('@/views/ReviewView.vue') },
   { path: '/admin/users', name: 'AdminUsers', component: () => import('@/views/UserManagementView.vue'), meta: { adminOnly: true } },
@@ -20,7 +22,13 @@ router.beforeEach((to, from, next) => {
   const userStore = useUserStore()
   if (!to.meta.guest && !userStore.isLoggedIn) {
     next('/login')
+  } else if (to.path === '/' && userStore.userInfo?.role === 'student') {
+    next('/student-space')
   } else if (to.meta.adminOnly && userStore.userInfo?.role !== 'admin') {
+    next('/')
+  } else if (to.meta.teacherOnly && userStore.userInfo?.role === 'student') {
+    next('/student-space')
+  } else if (to.meta.studentOnly && userStore.userInfo?.role !== 'student') {
     next('/')
   } else {
     next()
