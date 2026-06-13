@@ -70,6 +70,7 @@ async def question_generate_stream(
                     question_type=req.question_type,
                     questions=questions,
                     thread_id=thread_id,
+                    knowledge_point_id=req.knowledge_point_id,
                 )
 
             yield f"data: {json.dumps({'type': 'done', 'thread_id': thread_id, 'question_set_id': question_set_id}, ensure_ascii=False)}\n\n"
@@ -126,6 +127,7 @@ async def question_generate(
             question_type=req.question_type,
             questions=questions,
             thread_id=thread_id,
+            knowledge_point_id=req.knowledge_point_id,
         )
 
     return QuestionResponse(
@@ -188,6 +190,7 @@ async def question_history_update(
         question_type=req.question_type,
         questions=req.questions,
         favorite=req.favorite,
+        knowledge_point_id=req.knowledge_point_id,
     )
     if not item:
         raise HTTPException(status_code=404, detail="题集不存在")

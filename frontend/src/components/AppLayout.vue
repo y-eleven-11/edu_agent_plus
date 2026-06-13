@@ -25,6 +25,10 @@
           <el-icon><Document /></el-icon>
           <span>智能出题</span>
         </el-menu-item>
+        <el-menu-item index="/resources">
+          <el-icon><Collection /></el-icon>
+          <span>资源库</span>
+        </el-menu-item>
         <el-menu-item index="/homework">
           <el-icon><EditPen /></el-icon>
           <span>作业批改</span>
@@ -83,6 +87,7 @@ import {
   HomeFilled,
   ChatDotRound,
   Document,
+  Collection,
   EditPen,
   Reading,
   School,
@@ -102,6 +107,7 @@ const pageTitle = computed(() => {
     '/': '首页',
     '/chat': '智能对话',
     '/question': '智能出题',
+    '/resources': '资源库',
     '/homework': '作业批改',
     '/course': '课程设计',
     '/review': '审核中心',

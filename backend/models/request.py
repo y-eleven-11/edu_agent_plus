@@ -58,6 +58,7 @@ class QuestionRequest(BaseModel):
         pattern=r"^(choice|single_choice|multiple_choice|fill_blank|essay|short_answer|mixed)$",
         description="题型",
     )
+    knowledge_point_id: Optional[str] = Field(None, description="关联知识点ID")
 
 
 class QuestionSetUpdateRequest(BaseModel):
@@ -73,6 +74,7 @@ class QuestionSetUpdateRequest(BaseModel):
     )
     questions: Optional[list[dict]] = None
     favorite: Optional[bool] = None
+    knowledge_point_id: Optional[str] = None
 
 
 class HomeworkGradeRequest(BaseModel):
@@ -121,6 +123,7 @@ class CourseDesignRequest(BaseModel):
     objectives: str = Field(default="", description="教学目标")
     document_content: Optional[str] = Field(None, description="上传文档的内容")
     thread_id: Optional[str] = Field(None, description="会话线程ID")
+    knowledge_point_id: Optional[str] = Field(None, description="关联知识点ID")
 
 
 class CoursePlanUpdateRequest(BaseModel):
@@ -138,6 +141,55 @@ class CoursePlanUpdateRequest(BaseModel):
     notes: Optional[str] = None
     content: Optional[str] = None
     favorite: Optional[bool] = None
+    knowledge_point_id: Optional[str] = None
+
+
+class ResourceCourseRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    subject: str = Field(default="Python", min_length=1, max_length=50)
+    description: str = Field(default="", max_length=1000)
+    favorite: Optional[bool] = None
+
+
+class ResourceChapterRequest(BaseModel):
+    course_id: str
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class KnowledgePointRequest(BaseModel):
+    course_id: str
+    chapter_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    tags: list[str] = Field(default_factory=list)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class KnowledgeDocumentRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    subject: str = Field(default="Python", min_length=1, max_length=50)
+    course_id: Optional[str] = None
+    chapter_id: Optional[str] = None
+    knowledge_point_id: Optional[str] = None
+    filename: str = Field(default="", max_length=200)
+    content: str = Field(default="")
+    summary: str = Field(default="", max_length=4000)
+    favorite: Optional[bool] = None
+
+
+class GenerateFromKnowledgeRequest(BaseModel):
+    knowledge_point_id: Optional[str] = None
+    course_id: Optional[str] = None
+    subject: str = Field(default="Python")
+    topic: str = Field(default="")
+    count: int = Field(default=5, ge=1, le=10)
+    difficulty: str = Field(default="medium", pattern=r"^(easy|medium|hard)$")
+    question_type: str = Field(default="choice")
+    target_audience: str = Field(default="")
+    duration: str = Field(default="")
+    objectives: str = Field(default="")
 
 
 class ReviewActionRequest(BaseModel):

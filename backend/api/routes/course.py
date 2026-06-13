@@ -187,6 +187,7 @@ async def course_design_stream(
                     plan=task_data,
                     content=content,
                     thread_id=thread_id,
+                    knowledge_point_id=req.knowledge_point_id,
                 )
 
             done_data = {
@@ -276,6 +277,7 @@ async def course_design(
             plan=result_task_data,
             content=content,
             thread_id=thread_id,
+            knowledge_point_id=req.knowledge_point_id,
         )
 
     return CourseDesignResponse(
@@ -341,6 +343,7 @@ async def course_history_update(
         notes=req.notes,
         content=req.content,
         favorite=req.favorite,
+        knowledge_point_id=req.knowledge_point_id,
     )
     if not item:
         raise HTTPException(status_code=404, detail="课程方案不存在")

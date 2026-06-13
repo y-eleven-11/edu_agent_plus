@@ -56,6 +56,67 @@ CREATE INDEX IF NOT EXISTS idx_users_role_active
 CREATE INDEX IF NOT EXISTS idx_users_updated
   ON users(updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS resource_courses (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  subject        TEXT NOT NULL DEFAULT 'Python',
+  description    TEXT NOT NULL DEFAULT '',
+  favorite       INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resource_courses_owner_updated
+  ON resource_courses(owner_user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS resource_chapters (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  course_id      TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  description    TEXT NOT NULL DEFAULT '',
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resource_chapters_course
+  ON resource_chapters(owner_user_id, course_id, sort_order, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_points (
+  id             TEXT PRIMARY KEY,
+  owner_user_id  TEXT NOT NULL,
+  course_id      TEXT NOT NULL,
+  chapter_id     TEXT,
+  title          TEXT NOT NULL,
+  description    TEXT NOT NULL DEFAULT '',
+  tags_json      TEXT NOT NULL DEFAULT '[]',
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_points_course
+  ON knowledge_points(owner_user_id, course_id, chapter_id, sort_order, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_documents (
+  id                 TEXT PRIMARY KEY,
+  owner_user_id      TEXT NOT NULL,
+  title              TEXT NOT NULL,
+  subject            TEXT NOT NULL DEFAULT 'Python',
+  course_id          TEXT,
+  chapter_id         TEXT,
+  knowledge_point_id TEXT,
+  filename           TEXT NOT NULL DEFAULT '',
+  content            TEXT NOT NULL DEFAULT '',
+  summary            TEXT NOT NULL DEFAULT '',
+  favorite           INTEGER NOT NULL DEFAULT 0,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_documents_owner_updated
+  ON knowledge_documents(owner_user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_knowledge_documents_scope
+  ON knowledge_documents(owner_user_id, course_id, chapter_id, knowledge_point_id);
+
 CREATE TABLE IF NOT EXISTS submissions (
   id               TEXT PRIMARY KEY,
   owner_user_id    TEXT NOT NULL,
@@ -94,6 +155,7 @@ CREATE TABLE IF NOT EXISTS question_sets (
   question_count   INTEGER NOT NULL DEFAULT 0,
   questions_json   TEXT NOT NULL DEFAULT '[]',
   favorite         INTEGER NOT NULL DEFAULT 0,
+  knowledge_point_id TEXT,
   source_thread_id TEXT,
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
@@ -118,6 +180,7 @@ CREATE TABLE IF NOT EXISTS course_plans (
   notes             TEXT NOT NULL DEFAULT '',
   content           TEXT NOT NULL DEFAULT '',
   favorite          INTEGER NOT NULL DEFAULT 0,
+  knowledge_point_id TEXT,
   source_thread_id  TEXT,
   document_filename TEXT NOT NULL DEFAULT '',
   created_at        TEXT NOT NULL,
@@ -245,7 +308,9 @@ async def _ensure_product_columns(conn: aiosqlite.Connection) -> None:
     await _ensure_column(conn, "submissions", "standard_answer", "TEXT NOT NULL DEFAULT ''")
     await _ensure_column(conn, "submissions", "favorite", "INTEGER NOT NULL DEFAULT 0")
     await _ensure_column(conn, "question_sets", "favorite", "INTEGER NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "question_sets", "knowledge_point_id", "TEXT")
     await _ensure_column(conn, "course_plans", "favorite", "INTEGER NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "course_plans", "knowledge_point_id", "TEXT")
 
 
 async def _migrate_legacy_submissions(conn: aiosqlite.Connection) -> None:
@@ -450,6 +515,530 @@ async def deactivate_user(user_id: str) -> None:
     await conn.commit()
 
 
+async def create_resource_course(
+    *,
+    owner_user_id: str,
+    title: str,
+    subject: str = "Python",
+    description: str = "",
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("course")
+    await conn.execute(
+        """
+        INSERT INTO resource_courses(
+          id, owner_user_id, title, subject, description, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, title, subject, description, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_resource_courses(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    subject: str | None = None,
+    favorite: int | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["title", "subject", "description"], keyword)
+    if subject:
+        where.append("subject = ?")
+        params.append(subject)
+    if favorite is not None:
+        where.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    params.append(limit)
+    return await _fetch_all(
+        f"""
+        SELECT * FROM resource_courses
+        WHERE {' AND '.join(where)}
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+
+
+async def get_resource_course(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM resource_courses WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    return rows[0] if rows else None
+
+
+async def update_resource_course(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    description: str | None = None,
+    favorite: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (("title", title), ("subject", subject), ("description", description)):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if favorite is not None:
+        fields.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    if not fields:
+        return await get_resource_course(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE resource_courses SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_resource_course(owner_user_id, item_id)
+
+
+async def delete_resource_course(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    await conn.execute(
+        "DELETE FROM knowledge_documents WHERE owner_user_id = ? AND course_id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.execute(
+        "DELETE FROM knowledge_points WHERE owner_user_id = ? AND course_id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.execute(
+        "DELETE FROM resource_chapters WHERE owner_user_id = ? AND course_id = ?",
+        (owner_user_id, item_id),
+    )
+    cur = await conn.execute(
+        "DELETE FROM resource_courses WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def create_resource_chapter(
+    *,
+    owner_user_id: str,
+    course_id: str,
+    title: str,
+    description: str = "",
+    sort_order: int = 0,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("chapter")
+    await conn.execute(
+        """
+        INSERT INTO resource_chapters(
+          id, owner_user_id, course_id, title, description, sort_order, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, course_id, title, description, sort_order, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_resource_chapters(
+    owner_user_id: str,
+    *,
+    course_id: str | None = None,
+    keyword: str | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    if course_id:
+        where.append("course_id = ?")
+        params.append(course_id)
+    _append_like_filter(where, params, ["title", "description"], keyword)
+    params.append(limit)
+    return await _fetch_all(
+        f"""
+        SELECT * FROM resource_chapters
+        WHERE {' AND '.join(where)}
+        ORDER BY sort_order ASC, updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+
+
+async def get_resource_chapter(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM resource_chapters WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    return rows[0] if rows else None
+
+
+async def update_resource_chapter(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    course_id: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    sort_order: int | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("course_id", course_id),
+        ("title", title),
+        ("description", description),
+        ("sort_order", sort_order),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if not fields:
+        return await get_resource_chapter(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE resource_chapters SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_resource_chapter(owner_user_id, item_id)
+
+
+async def delete_resource_chapter(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    await conn.execute(
+        "UPDATE knowledge_points SET chapter_id = NULL WHERE owner_user_id = ? AND chapter_id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.execute(
+        "UPDATE knowledge_documents SET chapter_id = NULL WHERE owner_user_id = ? AND chapter_id = ?",
+        (owner_user_id, item_id),
+    )
+    cur = await conn.execute(
+        "DELETE FROM resource_chapters WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def create_knowledge_point(
+    *,
+    owner_user_id: str,
+    course_id: str,
+    chapter_id: str | None = None,
+    title: str,
+    description: str = "",
+    tags: list[str] | None = None,
+    sort_order: int = 0,
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("kp")
+    await conn.execute(
+        """
+        INSERT INTO knowledge_points(
+          id, owner_user_id, course_id, chapter_id, title, description,
+          tags_json, sort_order, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, course_id, chapter_id, title, description, _to_json(tags or []), sort_order, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_knowledge_points(
+    owner_user_id: str,
+    *,
+    course_id: str | None = None,
+    chapter_id: str | None = None,
+    keyword: str | None = None,
+    limit: int = 300,
+) -> list[dict]:
+    where = ["kp.owner_user_id = ?"]
+    params: list = [owner_user_id]
+    if course_id:
+        where.append("kp.course_id = ?")
+        params.append(course_id)
+    if chapter_id:
+        where.append("kp.chapter_id = ?")
+        params.append(chapter_id)
+    _append_like_filter(where, params, ["kp.title", "kp.description", "rc.title", "ch.title"], keyword)
+    params.append(limit)
+    rows = await _fetch_all(
+        f"""
+        SELECT kp.*, rc.title AS course_title, ch.title AS chapter_title
+        FROM knowledge_points kp
+        LEFT JOIN resource_courses rc ON rc.id = kp.course_id
+        LEFT JOIN resource_chapters ch ON ch.id = kp.chapter_id
+        WHERE {' AND '.join(where)}
+        ORDER BY kp.sort_order ASC, kp.updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+    for row in rows:
+        row["tags"] = json.loads(row.pop("tags_json") or "[]")
+    return rows
+
+
+async def get_knowledge_point(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        """
+        SELECT kp.*, rc.title AS course_title, ch.title AS chapter_title
+        FROM knowledge_points kp
+        LEFT JOIN resource_courses rc ON rc.id = kp.course_id
+        LEFT JOIN resource_chapters ch ON ch.id = kp.chapter_id
+        WHERE kp.owner_user_id = ? AND kp.id = ?
+        """,
+        (owner_user_id, item_id),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    row["tags"] = json.loads(row.pop("tags_json") or "[]")
+    return row
+
+
+async def update_knowledge_point(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    course_id: str | None = None,
+    chapter_id: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    tags: list[str] | None = None,
+    sort_order: int | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("course_id", course_id),
+        ("chapter_id", chapter_id),
+        ("title", title),
+        ("description", description),
+        ("sort_order", sort_order),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if tags is not None:
+        fields.append("tags_json = ?")
+        params.append(_to_json(tags))
+    if not fields:
+        return await get_knowledge_point(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE knowledge_points SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_knowledge_point(owner_user_id, item_id)
+
+
+async def delete_knowledge_point(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    await conn.execute(
+        "UPDATE question_sets SET knowledge_point_id = NULL WHERE owner_user_id = ? AND knowledge_point_id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.execute(
+        "UPDATE course_plans SET knowledge_point_id = NULL WHERE owner_user_id = ? AND knowledge_point_id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.execute(
+        "UPDATE knowledge_documents SET knowledge_point_id = NULL WHERE owner_user_id = ? AND knowledge_point_id = ?",
+        (owner_user_id, item_id),
+    )
+    cur = await conn.execute(
+        "DELETE FROM knowledge_points WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def save_knowledge_document(
+    *,
+    owner_user_id: str,
+    title: str,
+    subject: str = "Python",
+    course_id: str | None = None,
+    chapter_id: str | None = None,
+    knowledge_point_id: str | None = None,
+    filename: str = "",
+    content: str = "",
+    summary: str = "",
+) -> str:
+    conn = await get_connection()
+    now = _now()
+    item_id = _new_id("kdoc")
+    await conn.execute(
+        """
+        INSERT INTO knowledge_documents(
+          id, owner_user_id, title, subject, course_id, chapter_id, knowledge_point_id,
+          filename, content, summary, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (item_id, owner_user_id, title, subject, course_id, chapter_id, knowledge_point_id, filename, content, summary, now, now),
+    )
+    await conn.commit()
+    return item_id
+
+
+async def list_knowledge_documents(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    subject: str | None = None,
+    course_id: str | None = None,
+    chapter_id: str | None = None,
+    knowledge_point_id: str | None = None,
+    favorite: int | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    where = ["kd.owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["kd.title", "kd.subject", "kd.filename", "kd.summary", "kd.content"], keyword)
+    for field, value in (
+        ("kd.subject", subject),
+        ("kd.course_id", course_id),
+        ("kd.chapter_id", chapter_id),
+        ("kd.knowledge_point_id", knowledge_point_id),
+    ):
+        if value:
+            where.append(f"{field} = ?")
+            params.append(value)
+    if favorite is not None:
+        where.append("kd.favorite = ?")
+        params.append(1 if favorite else 0)
+    params.append(limit)
+    return await _fetch_all(
+        f"""
+        SELECT kd.id, kd.title, kd.subject, kd.course_id, kd.chapter_id,
+               kd.knowledge_point_id, kd.filename, kd.summary, kd.favorite,
+               kd.created_at, kd.updated_at,
+               rc.title AS course_title, ch.title AS chapter_title, kp.title AS knowledge_point_title
+        FROM knowledge_documents kd
+        LEFT JOIN resource_courses rc ON rc.id = kd.course_id
+        LEFT JOIN resource_chapters ch ON ch.id = kd.chapter_id
+        LEFT JOIN knowledge_points kp ON kp.id = kd.knowledge_point_id
+        WHERE {' AND '.join(where)}
+        ORDER BY kd.updated_at DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
+
+
+async def get_knowledge_document(owner_user_id: str, item_id: str) -> dict | None:
+    rows = await _fetch_all(
+        "SELECT * FROM knowledge_documents WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    return rows[0] if rows else None
+
+
+async def update_knowledge_document(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    course_id: str | None = None,
+    chapter_id: str | None = None,
+    knowledge_point_id: str | None = None,
+    filename: str | None = None,
+    content: str | None = None,
+    summary: str | None = None,
+    favorite: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("title", title),
+        ("subject", subject),
+        ("course_id", course_id),
+        ("chapter_id", chapter_id),
+        ("knowledge_point_id", knowledge_point_id),
+        ("filename", filename),
+        ("content", content),
+        ("summary", summary),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if favorite is not None:
+        fields.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    if not fields:
+        return await get_knowledge_document(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE knowledge_documents SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_knowledge_document(owner_user_id, item_id)
+
+
+async def delete_knowledge_document(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    cur = await conn.execute(
+        "DELETE FROM knowledge_documents WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
+async def get_knowledge_context(owner_user_id: str, knowledge_point_id: str | None = None, course_id: str | None = None) -> str:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    if knowledge_point_id:
+        where.append("knowledge_point_id = ?")
+        params.append(knowledge_point_id)
+    elif course_id:
+        where.append("course_id = ?")
+        params.append(course_id)
+    rows = await _fetch_all(
+        f"""
+        SELECT title, summary, content FROM knowledge_documents
+        WHERE {' AND '.join(where)}
+        ORDER BY updated_at DESC
+        LIMIT 5
+        """,
+        tuple(params),
+    )
+    parts = []
+    for row in rows:
+        text = row.get("summary") or row.get("content") or ""
+        parts.append(f"【{row.get('title')}】\n{text[:2000]}")
+    return "\n\n".join(parts)
+
+
 async def save_question_set(
     *,
     owner_user_id: str,
@@ -459,6 +1048,7 @@ async def save_question_set(
     question_type: str,
     questions: list[dict],
     thread_id: str | None = None,
+    knowledge_point_id: str | None = None,
 ) -> str:
     conn = await get_connection()
     now = _now()
@@ -468,8 +1058,9 @@ async def save_question_set(
         """
         INSERT INTO question_sets(
           id, owner_user_id, title, subject, topic, difficulty, question_type,
-          question_count, questions_json, source_thread_id, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+          question_count, questions_json, favorite, knowledge_point_id,
+          source_thread_id, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             item_id,
@@ -481,6 +1072,8 @@ async def save_question_set(
             question_type,
             len(questions),
             _to_json(questions),
+            0,
+            knowledge_point_id,
             thread_id,
             now,
             now,
@@ -508,29 +1101,32 @@ async def list_question_sets(
     favorite: int | None = None,
     limit: int = 50,
 ) -> list[dict]:
-    where = ["owner_user_id = ?"]
+    where = ["qs.owner_user_id = ?"]
     params: list = [owner_user_id]
-    _append_like_filter(where, params, ["title", "subject", "topic"], keyword)
+    _append_like_filter(where, params, ["qs.title", "qs.subject", "qs.topic"], keyword)
     if subject:
-        where.append("subject = ?")
+        where.append("qs.subject = ?")
         params.append(subject)
     if difficulty:
-        where.append("difficulty = ?")
+        where.append("qs.difficulty = ?")
         params.append(difficulty)
     if question_type:
-        where.append("question_type = ?")
+        where.append("qs.question_type = ?")
         params.append(question_type)
     if favorite is not None:
-        where.append("favorite = ?")
+        where.append("qs.favorite = ?")
         params.append(1 if favorite else 0)
     params.append(limit)
     return await _fetch_all(
         f"""
-        SELECT id, title, subject, topic, difficulty, question_type, question_count,
-               favorite, source_thread_id, created_at, updated_at
-        FROM question_sets
+        SELECT qs.id, qs.title, qs.subject, qs.topic, qs.difficulty, qs.question_type,
+               qs.question_count, qs.favorite, qs.knowledge_point_id,
+               qs.source_thread_id, qs.created_at, qs.updated_at,
+               kp.title AS knowledge_point_title
+        FROM question_sets qs
+        LEFT JOIN knowledge_points kp ON kp.id = qs.knowledge_point_id
         WHERE {' AND '.join(where)}
-        ORDER BY updated_at DESC
+        ORDER BY qs.updated_at DESC
         LIMIT ?
         """,
         tuple(params),
@@ -539,7 +1135,12 @@ async def list_question_sets(
 
 async def get_question_set(owner_user_id: str, item_id: str) -> dict | None:
     rows = await _fetch_all(
-        "SELECT * FROM question_sets WHERE owner_user_id = ? AND id = ?",
+        """
+        SELECT qs.*, kp.title AS knowledge_point_title
+        FROM question_sets qs
+        LEFT JOIN knowledge_points kp ON kp.id = qs.knowledge_point_id
+        WHERE qs.owner_user_id = ? AND qs.id = ?
+        """,
         (owner_user_id, item_id),
     )
     if not rows:
@@ -560,6 +1161,7 @@ async def update_question_set(
     question_type: str | None = None,
     questions: list[dict] | None = None,
     favorite: bool | None = None,
+    knowledge_point_id: str | None = None,
 ) -> dict | None:
     conn = await get_connection()
     now = _now()
@@ -571,6 +1173,7 @@ async def update_question_set(
         ("topic", topic),
         ("difficulty", difficulty),
         ("question_type", question_type),
+        ("knowledge_point_id", knowledge_point_id),
     ):
         if value is not None:
             fields.append(f"{field} = ?")
@@ -616,6 +1219,7 @@ async def save_course_plan(
     content: str,
     thread_id: str | None = None,
     document_filename: str = "",
+    knowledge_point_id: str | None = None,
 ) -> str:
     conn = await get_connection()
     now = _now()
@@ -625,8 +1229,9 @@ async def save_course_plan(
         INSERT INTO course_plans(
           id, owner_user_id, title, subject, topic, target_audience, duration,
           objectives_json, outline_json, materials_json, assessment, notes,
-          content, source_thread_id, document_filename, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          content, favorite, knowledge_point_id, source_thread_id, document_filename,
+          created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             item_id,
@@ -642,6 +1247,8 @@ async def save_course_plan(
             plan.get("assessment", ""),
             plan.get("notes", ""),
             content,
+            0,
+            knowledge_point_id,
             thread_id,
             document_filename,
             now,
@@ -658,30 +1265,36 @@ async def list_course_plans(
     keyword: str | None = None,
     subject: str | None = None,
     favorite: int | None = None,
+    knowledge_point_id: str | None = None,
     limit: int = 50,
 ) -> list[dict]:
-    where = ["owner_user_id = ?"]
+    where = ["cp.owner_user_id = ?"]
     params: list = [owner_user_id]
     _append_like_filter(
         where,
         params,
-        ["title", "subject", "topic", "target_audience", "duration", "content"],
+        ["cp.title", "cp.subject", "cp.topic", "cp.target_audience", "cp.duration", "cp.content"],
         keyword,
     )
     if subject:
-        where.append("subject = ?")
+        where.append("cp.subject = ?")
         params.append(subject)
     if favorite is not None:
-        where.append("favorite = ?")
+        where.append("cp.favorite = ?")
         params.append(1 if favorite else 0)
+    if knowledge_point_id:
+        where.append("cp.knowledge_point_id = ?")
+        params.append(knowledge_point_id)
     params.append(limit)
     return await _fetch_all(
         f"""
-        SELECT id, title, subject, topic, target_audience, duration,
-               favorite, source_thread_id, created_at, updated_at
-        FROM course_plans
+        SELECT cp.id, cp.title, cp.subject, cp.topic, cp.target_audience, cp.duration,
+               cp.favorite, cp.knowledge_point_id, cp.source_thread_id,
+               cp.created_at, cp.updated_at, kp.title AS knowledge_point_title
+        FROM course_plans cp
+        LEFT JOIN knowledge_points kp ON kp.id = cp.knowledge_point_id
         WHERE {' AND '.join(where)}
-        ORDER BY updated_at DESC
+        ORDER BY cp.updated_at DESC
         LIMIT ?
         """,
         tuple(params),
@@ -690,7 +1303,12 @@ async def list_course_plans(
 
 async def get_course_plan(owner_user_id: str, item_id: str) -> dict | None:
     rows = await _fetch_all(
-        "SELECT * FROM course_plans WHERE owner_user_id = ? AND id = ?",
+        """
+        SELECT cp.*, kp.title AS knowledge_point_title
+        FROM course_plans cp
+        LEFT JOIN knowledge_points kp ON kp.id = cp.knowledge_point_id
+        WHERE cp.owner_user_id = ? AND cp.id = ?
+        """,
         (owner_user_id, item_id),
     )
     if not rows:
@@ -718,6 +1336,7 @@ async def update_course_plan(
     notes: str | None = None,
     content: str | None = None,
     favorite: bool | None = None,
+    knowledge_point_id: str | None = None,
 ) -> dict | None:
     conn = await get_connection()
     now = _now()
@@ -732,6 +1351,7 @@ async def update_course_plan(
         ("assessment", assessment),
         ("notes", notes),
         ("content", content),
+        ("knowledge_point_id", knowledge_point_id),
     ):
         if value is not None:
             fields.append(f"{field} = ?")
