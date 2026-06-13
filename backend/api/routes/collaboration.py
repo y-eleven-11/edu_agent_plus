@@ -1,6 +1,6 @@
 """Classroom collaboration routes for teachers and students."""
 
-from sqlite3 import IntegrityError
+from pymysql.err import IntegrityError
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 

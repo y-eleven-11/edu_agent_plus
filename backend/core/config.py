@@ -35,6 +35,14 @@ class Settings(BaseSettings):
     # Checkpoint
     CHECKPOINT_DB: str = "./data/checkpoints.db"
 
+    # MySQL business data store. LangGraph checkpoint still uses CHECKPOINT_DB.
+    MYSQL_HOST: str = "127.0.0.1"
+    MYSQL_PORT: int = 3306
+    MYSQL_USER: str = "root"
+    MYSQL_PASSWORD: str = "1234"
+    MYSQL_DATABASE: str = "edu_agent_plus"
+    MYSQL_CHARSET: str = "utf8mb4"
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",

@@ -1,7 +1,7 @@
 """Admin-only management routes."""
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlite3 import IntegrityError
+from pymysql.err import IntegrityError
 
 from api.deps import require_admin
 from data.product_objects import (

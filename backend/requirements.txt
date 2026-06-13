@@ -32,6 +32,7 @@ python-jose[cryptography]>=3.3.0
 redis>=5.0.0
 sqlalchemy>=2.0.0
 aiosqlite>=0.20.0
+aiomysql>=0.2.0
 
 # Observability
 sentry-sdk[fastapi]>=2.10.0

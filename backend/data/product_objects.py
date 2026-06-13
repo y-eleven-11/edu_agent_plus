@@ -1,4 +1,4 @@
-"""
+﻿"""
 Product object storage.
 
 This module stores the system's core data objects:
@@ -13,27 +13,13 @@ Legacy teaching-management objects like classes/students/assignments have been r
 
 from __future__ import annotations
 
-import aiosqlite
 import hashlib
 import json
-import os
 import secrets
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
-from core.config import settings
-
-
-def _resolve_db_path() -> str:
-    checkpoint_path = Path(settings.CHECKPOINT_DB)
-    if not checkpoint_path.is_absolute():
-        backend_dir = Path(__file__).resolve().parents[1]
-        checkpoint_path = backend_dir / checkpoint_path
-    return str(checkpoint_path.parent / "product.db")
-
-
-DB_PATH = _resolve_db_path()
+from data.mysql_store import MySQLConnection, execute_schema_file, get_connection as get_mysql_connection
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -204,7 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_class_assignment_assignment
 CREATE TABLE IF NOT EXISTS submissions (
   id               TEXT PRIMARY KEY,
   owner_user_id    TEXT NOT NULL,
-  title            TEXT NOT NULL DEFAULT '作业批改记录',
+  title            TEXT NOT NULL DEFAULT '浣滀笟鎵规敼璁板綍',
   subject          TEXT NOT NULL DEFAULT 'Python',
   question         TEXT NOT NULL DEFAULT '',
   content          TEXT NOT NULL,
@@ -307,7 +293,7 @@ DROP TABLE IF EXISTS students;
 """
 
 
-_conn: aiosqlite.Connection | None = None
+_conn: MySQLConnection | None = None
 
 
 def _now() -> str:
@@ -338,8 +324,8 @@ def _verify_password(password: str, salt: str, password_hash: str) -> bool:
     return secrets.compare_digest(digest, password_hash)
 
 
-async def get_connection() -> aiosqlite.Connection:
-    """Get the shared SQLite connection."""
+async def get_connection() -> MySQLConnection:
+    """Get the shared MySQL connection for product objects."""
     global _conn
     if _conn is None:
         await init_db()
@@ -348,35 +334,25 @@ async def get_connection() -> aiosqlite.Connection:
 
 async def _fetch_all(sql: str, params: tuple = ()) -> list[dict]:
     conn = await get_connection()
-    conn.row_factory = aiosqlite.Row
     cur = await conn.execute(sql, params)
     rows = await cur.fetchall()
     return [dict(row) for row in rows]
 
 
 async def init_db() -> None:
-    """Initialize the product database."""
+    """Initialize MySQL product tables."""
     global _conn
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    _conn = await aiosqlite.connect(DB_PATH)
-    await _conn.executescript(DROP_OLD_TABLES)
-    await _migrate_legacy_submissions(_conn)
-    await _migrate_users_for_student_role(_conn)
-    await _conn.executescript(SCHEMA)
-    await _ensure_product_columns(_conn)
-    await _seed_default_admin()
-    await _conn.commit()
+    await execute_schema_file()
+    _conn = await get_mysql_connection()
 
 
-async def _column_exists(conn: aiosqlite.Connection, table: str, column: str) -> bool:
-    conn.row_factory = aiosqlite.Row
-    cur = await conn.execute(f"PRAGMA table_info({table})")
-    rows = await cur.fetchall()
-    return any(row["name"] == column for row in rows)
+async def _column_exists(conn: MySQLConnection, table: str, column: str) -> bool:
+    cur = await conn.execute(f"SHOW COLUMNS FROM `{table}` LIKE ?", (column,))
+    return bool(await cur.fetchone())
 
 
 async def _ensure_column(
-    conn: aiosqlite.Connection,
+    conn: MySQLConnection,
     table: str,
     column: str,
     definition: str,
@@ -385,19 +361,9 @@ async def _ensure_column(
         await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
-async def _ensure_product_columns(conn: aiosqlite.Connection) -> None:
-    """Add lightweight columns needed by the resource-management UI."""
-    await _ensure_column(conn, "submissions", "title", "TEXT NOT NULL DEFAULT '作业批改记录'")
-    await _ensure_column(conn, "submissions", "subject", "TEXT NOT NULL DEFAULT 'Python'")
-    await _ensure_column(conn, "submissions", "question", "TEXT NOT NULL DEFAULT ''")
-    await _ensure_column(conn, "submissions", "standard_answer", "TEXT NOT NULL DEFAULT ''")
-    await _ensure_column(conn, "submissions", "favorite", "INTEGER NOT NULL DEFAULT 0")
-    await _ensure_column(conn, "question_sets", "favorite", "INTEGER NOT NULL DEFAULT 0")
-    await _ensure_column(conn, "question_sets", "knowledge_point_id", "TEXT")
-    await _ensure_column(conn, "course_plans", "favorite", "INTEGER NOT NULL DEFAULT 0")
-    await _ensure_column(conn, "course_plans", "knowledge_point_id", "TEXT")
-    await _ensure_column(conn, "assignment_submissions", "student_user_id", "TEXT")
-    await _ensure_column(conn, "assignment_submissions", "class_id", "TEXT")
+async def _ensure_product_columns(conn: MySQLConnection) -> None:
+    """Compatibility hook kept for callers; schema is managed by mysql_schema.sql."""
+    return None
 
 
 async def _migrate_users_for_student_role(conn: aiosqlite.Connection) -> None:
@@ -1167,7 +1133,7 @@ async def get_knowledge_context(owner_user_id: str, knowledge_point_id: str | No
     parts = []
     for row in rows:
         text = row.get("summary") or row.get("content") or ""
-        parts.append(f"【{row.get('title')}】\n{text[:2000]}")
+        parts.append(f"[{row.get('title')}]\n{text[:2000]}")
     return "\n\n".join(parts)
 
 
@@ -1716,7 +1682,7 @@ async def link_assignment_to_class(owner_user_id: str, class_id: str, assignment
     item_id = _new_id("alink")
     await conn.execute(
         """
-        INSERT OR IGNORE INTO class_assignment_links(
+        INSERT IGNORE INTO class_assignment_links(
           id, owner_user_id, class_id, assignment_id, created_at, updated_at
         ) VALUES(?,?,?,?,?,?)
         """,
@@ -1914,7 +1880,7 @@ async def save_question_set(
     conn = await get_connection()
     now = _now()
     item_id = _new_id("qset")
-    title = f"{subject} - {topic or '综合练习'}"
+    title = f"{subject} - {topic or '缁煎悎缁冧範'}"
     await conn.execute(
         """
         INSERT INTO question_sets(
@@ -2268,7 +2234,7 @@ async def save_submission(
     now = _now()
     item_id = _new_id("sub")
     status = "review_required" if confidence < 0.7 else "graded"
-    title = question.strip().replace("\n", " ")[:48] or "作业批改记录"
+    title = question.strip().replace("\n", " ")[:48] or "浣滀笟鎵规敼璁板綍"
     await conn.execute(
         """
         INSERT INTO submissions(
@@ -2504,3 +2470,4 @@ async def update_review_task_by_thread(
         (score_after, now, owner_user_id, thread_id),
     )
     await conn.commit()
+
