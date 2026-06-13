@@ -3,16 +3,18 @@
 """
 import json
 import uuid
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from api.deps import get_current_user, get_graph
 from data.product_objects import (
+    delete_question_set,
     get_question_set,
     list_question_sets,
     save_question_set,
+    update_question_set,
 )
-from models.request import QuestionRequest
+from models.request import QuestionRequest, QuestionSetUpdateRequest
 from models.response import QuestionResponse
 
 router = APIRouter(prefix="/api/question", tags=["出题"])
@@ -136,9 +138,25 @@ async def question_generate(
 
 
 @router.get("/history")
-async def question_history(user: dict = Depends(get_current_user)):
+async def question_history(
+    keyword: str | None = Query(default=None),
+    subject: str | None = Query(default=None),
+    difficulty: str | None = Query(default=None),
+    question_type: str | None = Query(default=None),
+    favorite: int | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
     """题集历史列表。"""
-    return {"items": await list_question_sets(user["user_id"])}
+    return {
+        "items": await list_question_sets(
+            user["user_id"],
+            keyword=keyword,
+            subject=subject,
+            difficulty=difficulty,
+            question_type=question_type,
+            favorite=favorite,
+        )
+    }
 
 
 @router.get("/history/{question_set_id}")
@@ -151,3 +169,51 @@ async def question_history_detail(
     if not item:
         raise HTTPException(status_code=404, detail="题集不存在")
     return item
+
+
+@router.put("/history/{question_set_id}")
+async def question_history_update(
+    question_set_id: str,
+    req: QuestionSetUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """编辑题集并保存到题库。"""
+    item = await update_question_set(
+        user["user_id"],
+        question_set_id,
+        title=req.title,
+        subject=req.subject,
+        topic=req.topic,
+        difficulty=req.difficulty,
+        question_type=req.question_type,
+        questions=req.questions,
+        favorite=req.favorite,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="题集不存在")
+    return item
+
+
+@router.patch("/history/{question_set_id}/favorite")
+async def question_history_favorite(
+    question_set_id: str,
+    favorite: bool = Body(..., embed=True),
+    user: dict = Depends(get_current_user),
+):
+    """收藏或取消收藏题集。"""
+    item = await update_question_set(user["user_id"], question_set_id, favorite=favorite)
+    if not item:
+        raise HTTPException(status_code=404, detail="题集不存在")
+    return item
+
+
+@router.delete("/history/{question_set_id}")
+async def question_history_delete(
+    question_set_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """删除题集。"""
+    deleted = await delete_question_set(user["user_id"], question_set_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="题集不存在")
+    return {"ok": True}

@@ -3,20 +3,27 @@
 """
 import json
 import uuid
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from api.deps import get_current_user, get_graph
 from data.product_objects import (
     create_review_task,
+    delete_submission,
     get_submission,
     list_review_tasks,
     list_submissions,
     save_submission,
+    update_submission,
     update_review_task_by_thread,
 )
-from models.request import HomeworkGradeRequest, ExamGradeRequest, ReviewActionRequest
+from models.request import (
+    HomeworkGradeRequest,
+    ExamGradeRequest,
+    ReviewActionRequest,
+    SubmissionUpdateRequest,
+)
 from models.response import GradeResponse, ExamGradeResponse, ReviewResponse
 
 router = APIRouter(prefix="/api/homework", tags=["批改"])
@@ -68,7 +75,10 @@ async def homework_grade_stream(
                 confidence = float(task_data.get("confidence", 0.0))
                 submission_id = await save_submission(
                     owner_user_id=user["user_id"],
+                    subject=req.subject,
+                    question=req.question,
                     content=req.student_answer,
+                    standard_answer=req.standard_answer,
                     total_score=task_data.get("total_score", 0),
                     confidence=confidence,
                     feedback=task_data.get("overall_feedback", ""),
@@ -131,7 +141,10 @@ async def homework_grade(
     confidence = float(task_data.get("confidence", 0.0))
     submission_id = await save_submission(
         owner_user_id=user["user_id"],
+        subject=req.subject,
+        question=req.question,
         content=req.student_answer,
+        standard_answer=req.standard_answer,
         total_score=task_data.get("total_score", 0),
         confidence=confidence,
         feedback=task_data.get("overall_feedback", ""),
@@ -286,9 +299,23 @@ async def review_action(
 
 
 @router.get("/history")
-async def grade_history(user: dict = Depends(get_current_user)):
+async def grade_history(
+    keyword: str | None = Query(default=None),
+    subject: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    favorite: int | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
     """作业提交/批改历史列表。"""
-    return {"items": await list_submissions(user["user_id"])}
+    return {
+        "items": await list_submissions(
+            user["user_id"],
+            keyword=keyword,
+            subject=subject,
+            status=status,
+            favorite=favorite,
+        )
+    }
 
 
 @router.get("/history/{submission_id}")
@@ -301,6 +328,46 @@ async def grade_history_detail(
     if not item:
         raise HTTPException(status_code=404, detail="批改记录不存在")
     return item
+
+
+@router.put("/history/{submission_id}")
+async def grade_history_update(
+    submission_id: str,
+    req: SubmissionUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """编辑并保存批改结果。"""
+    item = await update_submission(
+        user["user_id"],
+        submission_id,
+        title=req.title,
+        subject=req.subject,
+        question=req.question,
+        content=req.content,
+        standard_answer=req.standard_answer,
+        status=req.status,
+        total_score=req.total_score,
+        confidence=req.confidence,
+        feedback=req.feedback,
+        rubric_items=req.rubric_items,
+        suggestions=req.suggestions,
+        favorite=req.favorite,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="批改记录不存在")
+    return item
+
+
+@router.delete("/history/{submission_id}")
+async def grade_history_delete(
+    submission_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """删除批改记录。"""
+    deleted = await delete_submission(user["user_id"], submission_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="批改记录不存在")
+    return {"ok": True}
 
 
 @router.get("/review/tasks")

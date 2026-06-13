@@ -4,12 +4,20 @@ export function gradeHomework(data) {
   return api.post('/homework/grade', data)
 }
 
-export function getGradeHistory() {
-  return api.get('/homework/history')
+export function getGradeHistory(params = {}) {
+  return api.get('/homework/history', { params })
 }
 
 export function getGradeDetail(id) {
   return api.get(`/homework/history/${id}`)
+}
+
+export function updateGradeDetail(id, data) {
+  return api.put(`/homework/history/${id}`, data)
+}
+
+export function deleteGradeDetail(id) {
+  return api.delete(`/homework/history/${id}`)
 }
 
 export function getReviewTasks(status) {

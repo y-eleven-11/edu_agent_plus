@@ -59,7 +59,11 @@ CREATE INDEX IF NOT EXISTS idx_users_updated
 CREATE TABLE IF NOT EXISTS submissions (
   id               TEXT PRIMARY KEY,
   owner_user_id    TEXT NOT NULL,
+  title            TEXT NOT NULL DEFAULT '作业批改记录',
+  subject          TEXT NOT NULL DEFAULT 'Python',
+  question         TEXT NOT NULL DEFAULT '',
   content          TEXT NOT NULL,
+  standard_answer  TEXT NOT NULL DEFAULT '',
   submitted_at     TEXT,
   status           TEXT NOT NULL DEFAULT 'pending'
                    CHECK (status IN ('pending', 'graded', 'review_required', 'reviewed')),
@@ -68,6 +72,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   feedback         TEXT NOT NULL DEFAULT '',
   rubric_json      TEXT NOT NULL DEFAULT '[]',
   suggestions_json TEXT NOT NULL DEFAULT '[]',
+  favorite         INTEGER NOT NULL DEFAULT 0,
   thread_id        TEXT,
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
@@ -88,6 +93,7 @@ CREATE TABLE IF NOT EXISTS question_sets (
   question_type    TEXT NOT NULL DEFAULT 'choice',
   question_count   INTEGER NOT NULL DEFAULT 0,
   questions_json   TEXT NOT NULL DEFAULT '[]',
+  favorite         INTEGER NOT NULL DEFAULT 0,
   source_thread_id TEXT,
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
@@ -111,6 +117,7 @@ CREATE TABLE IF NOT EXISTS course_plans (
   assessment        TEXT NOT NULL DEFAULT '',
   notes             TEXT NOT NULL DEFAULT '',
   content           TEXT NOT NULL DEFAULT '',
+  favorite          INTEGER NOT NULL DEFAULT 0,
   source_thread_id  TEXT,
   document_filename TEXT NOT NULL DEFAULT '',
   created_at        TEXT NOT NULL,
@@ -208,8 +215,37 @@ async def init_db() -> None:
     await _conn.executescript(DROP_OLD_TABLES)
     await _migrate_legacy_submissions(_conn)
     await _conn.executescript(SCHEMA)
+    await _ensure_product_columns(_conn)
     await _seed_default_admin()
     await _conn.commit()
+
+
+async def _column_exists(conn: aiosqlite.Connection, table: str, column: str) -> bool:
+    conn.row_factory = aiosqlite.Row
+    cur = await conn.execute(f"PRAGMA table_info({table})")
+    rows = await cur.fetchall()
+    return any(row["name"] == column for row in rows)
+
+
+async def _ensure_column(
+    conn: aiosqlite.Connection,
+    table: str,
+    column: str,
+    definition: str,
+) -> None:
+    if not await _column_exists(conn, table, column):
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+async def _ensure_product_columns(conn: aiosqlite.Connection) -> None:
+    """Add lightweight columns needed by the resource-management UI."""
+    await _ensure_column(conn, "submissions", "title", "TEXT NOT NULL DEFAULT '作业批改记录'")
+    await _ensure_column(conn, "submissions", "subject", "TEXT NOT NULL DEFAULT 'Python'")
+    await _ensure_column(conn, "submissions", "question", "TEXT NOT NULL DEFAULT ''")
+    await _ensure_column(conn, "submissions", "standard_answer", "TEXT NOT NULL DEFAULT ''")
+    await _ensure_column(conn, "submissions", "favorite", "INTEGER NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "question_sets", "favorite", "INTEGER NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "course_plans", "favorite", "INTEGER NOT NULL DEFAULT 0")
 
 
 async def _migrate_legacy_submissions(conn: aiosqlite.Connection) -> None:
@@ -454,17 +490,50 @@ async def save_question_set(
     return item_id
 
 
-async def list_question_sets(owner_user_id: str, limit: int = 50) -> list[dict]:
+def _append_like_filter(where: list[str], params: list, columns: list[str], keyword: str | None) -> None:
+    if not keyword:
+        return
+    pattern = f"%{keyword.strip()}%"
+    where.append("(" + " OR ".join([f"{column} LIKE ?" for column in columns]) + ")")
+    params.extend([pattern] * len(columns))
+
+
+async def list_question_sets(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    subject: str | None = None,
+    difficulty: str | None = None,
+    question_type: str | None = None,
+    favorite: int | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["title", "subject", "topic"], keyword)
+    if subject:
+        where.append("subject = ?")
+        params.append(subject)
+    if difficulty:
+        where.append("difficulty = ?")
+        params.append(difficulty)
+    if question_type:
+        where.append("question_type = ?")
+        params.append(question_type)
+    if favorite is not None:
+        where.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    params.append(limit)
     return await _fetch_all(
-        """
+        f"""
         SELECT id, title, subject, topic, difficulty, question_type, question_count,
-               source_thread_id, created_at, updated_at
+               favorite, source_thread_id, created_at, updated_at
         FROM question_sets
-        WHERE owner_user_id = ?
+        WHERE {' AND '.join(where)}
         ORDER BY updated_at DESC
         LIMIT ?
         """,
-        (owner_user_id, limit),
+        tuple(params),
     )
 
 
@@ -478,6 +547,62 @@ async def get_question_set(owner_user_id: str, item_id: str) -> dict | None:
     row = rows[0]
     row["questions"] = json.loads(row.pop("questions_json") or "[]")
     return row
+
+
+async def update_question_set(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    topic: str | None = None,
+    difficulty: str | None = None,
+    question_type: str | None = None,
+    questions: list[dict] | None = None,
+    favorite: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("title", title),
+        ("subject", subject),
+        ("topic", topic),
+        ("difficulty", difficulty),
+        ("question_type", question_type),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if questions is not None:
+        fields.append("questions_json = ?")
+        params.append(_to_json(questions))
+        fields.append("question_count = ?")
+        params.append(len(questions))
+    if favorite is not None:
+        fields.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    if not fields:
+        return await get_question_set(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE question_sets SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_question_set(owner_user_id, item_id)
+
+
+async def delete_question_set(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    cur = await conn.execute(
+        "DELETE FROM question_sets WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
 
 
 async def save_course_plan(
@@ -527,17 +652,39 @@ async def save_course_plan(
     return item_id
 
 
-async def list_course_plans(owner_user_id: str, limit: int = 50) -> list[dict]:
+async def list_course_plans(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    subject: str | None = None,
+    favorite: int | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(
+        where,
+        params,
+        ["title", "subject", "topic", "target_audience", "duration", "content"],
+        keyword,
+    )
+    if subject:
+        where.append("subject = ?")
+        params.append(subject)
+    if favorite is not None:
+        where.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    params.append(limit)
     return await _fetch_all(
-        """
+        f"""
         SELECT id, title, subject, topic, target_audience, duration,
-               source_thread_id, created_at, updated_at
+               favorite, source_thread_id, created_at, updated_at
         FROM course_plans
-        WHERE owner_user_id = ?
+        WHERE {' AND '.join(where)}
         ORDER BY updated_at DESC
         LIMIT ?
         """,
-        (owner_user_id, limit),
+        tuple(params),
     )
 
 
@@ -555,6 +702,73 @@ async def get_course_plan(owner_user_id: str, item_id: str) -> dict | None:
     return row
 
 
+async def update_course_plan(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    topic: str | None = None,
+    target_audience: str | None = None,
+    duration: str | None = None,
+    objectives: list[str] | None = None,
+    outline: list[str] | None = None,
+    materials: list[str] | None = None,
+    assessment: str | None = None,
+    notes: str | None = None,
+    content: str | None = None,
+    favorite: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("title", title),
+        ("subject", subject),
+        ("topic", topic),
+        ("target_audience", target_audience),
+        ("duration", duration),
+        ("assessment", assessment),
+        ("notes", notes),
+        ("content", content),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    for field, value in (
+        ("objectives_json", objectives),
+        ("outline_json", outline),
+        ("materials_json", materials),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(_to_json(value))
+    if favorite is not None:
+        fields.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    if not fields:
+        return await get_course_plan(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE course_plans SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_course_plan(owner_user_id, item_id)
+
+
+async def delete_course_plan(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    cur = await conn.execute(
+        "DELETE FROM course_plans WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
+
+
 async def save_submission(
     *,
     owner_user_id: str,
@@ -564,24 +778,32 @@ async def save_submission(
     feedback: str,
     rubric_items: list[dict],
     suggestions: list[str],
+    subject: str = "Python",
+    question: str = "",
+    standard_answer: str = "",
     thread_id: str | None = None,
 ) -> str:
     conn = await get_connection()
     now = _now()
     item_id = _new_id("sub")
     status = "review_required" if confidence < 0.7 else "graded"
+    title = question.strip().replace("\n", " ")[:48] or "作业批改记录"
     await conn.execute(
         """
         INSERT INTO submissions(
-          id, owner_user_id, content, submitted_at, status, total_score,
-          confidence, feedback, rubric_json, suggestions_json, thread_id,
-          created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+          id, owner_user_id, title, subject, question, content, standard_answer,
+          submitted_at, status, total_score, confidence, feedback, rubric_json,
+          suggestions_json, thread_id, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             item_id,
             owner_user_id,
+            title,
+            subject,
+            question,
             content,
+            standard_answer,
             now,
             status,
             total_score,
@@ -598,17 +820,38 @@ async def save_submission(
     return item_id
 
 
-async def list_submissions(owner_user_id: str, limit: int = 50) -> list[dict]:
+async def list_submissions(
+    owner_user_id: str,
+    *,
+    keyword: str | None = None,
+    subject: str | None = None,
+    status: str | None = None,
+    favorite: int | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    where = ["owner_user_id = ?"]
+    params: list = [owner_user_id]
+    _append_like_filter(where, params, ["title", "subject", "question", "content", "feedback"], keyword)
+    if subject:
+        where.append("subject = ?")
+        params.append(subject)
+    if status:
+        where.append("status = ?")
+        params.append(status)
+    if favorite is not None:
+        where.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    params.append(limit)
     return await _fetch_all(
-        """
-        SELECT id, status, total_score, confidence, feedback, thread_id,
-               submitted_at, created_at, updated_at
+        f"""
+        SELECT id, title, subject, question, status, total_score, confidence,
+               feedback, favorite, thread_id, submitted_at, created_at, updated_at
         FROM submissions
-        WHERE owner_user_id = ?
+        WHERE {' AND '.join(where)}
         ORDER BY updated_at DESC
         LIMIT ?
         """,
-        (owner_user_id, limit),
+        tuple(params),
     )
 
 
@@ -623,6 +866,72 @@ async def get_submission(owner_user_id: str, item_id: str) -> dict | None:
     row["rubric_items"] = json.loads(row.pop("rubric_json") or "[]")
     row["suggestions"] = json.loads(row.pop("suggestions_json") or "[]")
     return row
+
+
+async def update_submission(
+    owner_user_id: str,
+    item_id: str,
+    *,
+    title: str | None = None,
+    subject: str | None = None,
+    question: str | None = None,
+    content: str | None = None,
+    standard_answer: str | None = None,
+    status: str | None = None,
+    total_score: int | None = None,
+    confidence: float | None = None,
+    feedback: str | None = None,
+    rubric_items: list[dict] | None = None,
+    suggestions: list[str] | None = None,
+    favorite: bool | None = None,
+) -> dict | None:
+    conn = await get_connection()
+    now = _now()
+    fields: list[str] = []
+    params: list = []
+    for field, value in (
+        ("title", title),
+        ("subject", subject),
+        ("question", question),
+        ("content", content),
+        ("standard_answer", standard_answer),
+        ("status", status),
+        ("total_score", total_score),
+        ("confidence", confidence),
+        ("feedback", feedback),
+    ):
+        if value is not None:
+            fields.append(f"{field} = ?")
+            params.append(value)
+    if rubric_items is not None:
+        fields.append("rubric_json = ?")
+        params.append(_to_json(rubric_items))
+    if suggestions is not None:
+        fields.append("suggestions_json = ?")
+        params.append(_to_json(suggestions))
+    if favorite is not None:
+        fields.append("favorite = ?")
+        params.append(1 if favorite else 0)
+    if not fields:
+        return await get_submission(owner_user_id, item_id)
+    fields.append("updated_at = ?")
+    params.extend([now, owner_user_id, item_id])
+    await conn.execute(
+        f"UPDATE submissions SET {', '.join(fields)} WHERE owner_user_id = ? AND id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    return await get_submission(owner_user_id, item_id)
+
+
+async def delete_submission(owner_user_id: str, item_id: str) -> bool:
+    conn = await get_connection()
+    cur = await conn.execute(
+        "DELETE FROM submissions WHERE owner_user_id = ? AND id = ?",
+        (owner_user_id, item_id),
+    )
+    await conn.commit()
+    return cur.rowcount > 0
 
 
 async def create_review_task(

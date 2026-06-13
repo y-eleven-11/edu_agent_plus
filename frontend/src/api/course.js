@@ -12,10 +12,18 @@ export function uploadDocument(file) {
   })
 }
 
-export function getCourseHistory() {
-  return api.get('/course/history')
+export function getCourseHistory(params = {}) {
+  return api.get('/course/history', { params })
 }
 
 export function getCourseDetail(id) {
   return api.get(`/course/history/${id}`)
+}
+
+export function updateCourseDetail(id, data) {
+  return api.put(`/course/history/${id}`, data)
+}
+
+export function deleteCourseDetail(id) {
+  return api.delete(`/course/history/${id}`)
 }

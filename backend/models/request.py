@@ -60,6 +60,21 @@ class QuestionRequest(BaseModel):
     )
 
 
+class QuestionSetUpdateRequest(BaseModel):
+    """题集更新请求"""
+
+    title: Optional[str] = Field(None, min_length=1, max_length=120)
+    subject: Optional[str] = Field(None, min_length=1, max_length=50)
+    topic: Optional[str] = Field(None, max_length=120)
+    difficulty: Optional[str] = Field(None, pattern=r"^(easy|medium|hard)$")
+    question_type: Optional[str] = Field(
+        None,
+        pattern=r"^(choice|single_choice|multiple_choice|fill_blank|essay|short_answer|mixed)$",
+    )
+    questions: Optional[list[dict]] = None
+    favorite: Optional[bool] = None
+
+
 class HomeworkGradeRequest(BaseModel):
     """批改作业请求"""
 
@@ -68,6 +83,23 @@ class HomeworkGradeRequest(BaseModel):
     student_answer: str = Field(..., min_length=1, description="学生答案")
     standard_answer: str = Field(default="", description="标准答案（可选）")
     thread_id: Optional[str] = Field(None, description="会话线程ID")
+
+
+class SubmissionUpdateRequest(BaseModel):
+    """批改记录更新请求"""
+
+    title: Optional[str] = Field(None, min_length=1, max_length=120)
+    subject: Optional[str] = Field(None, min_length=1, max_length=50)
+    question: Optional[str] = None
+    content: Optional[str] = None
+    standard_answer: Optional[str] = None
+    status: Optional[str] = Field(None, pattern=r"^(pending|graded|review_required|reviewed)$")
+    total_score: Optional[int] = Field(None, ge=0, le=100)
+    confidence: Optional[float] = Field(None, ge=0, le=1)
+    feedback: Optional[str] = None
+    rubric_items: Optional[list[dict]] = None
+    suggestions: Optional[list[str]] = None
+    favorite: Optional[bool] = None
 
 
 class ExamGradeRequest(BaseModel):
@@ -89,6 +121,23 @@ class CourseDesignRequest(BaseModel):
     objectives: str = Field(default="", description="教学目标")
     document_content: Optional[str] = Field(None, description="上传文档的内容")
     thread_id: Optional[str] = Field(None, description="会话线程ID")
+
+
+class CoursePlanUpdateRequest(BaseModel):
+    """课程方案更新请求"""
+
+    title: Optional[str] = Field(None, min_length=1, max_length=120)
+    subject: Optional[str] = Field(None, min_length=1, max_length=50)
+    topic: Optional[str] = Field(None, max_length=120)
+    target_audience: Optional[str] = None
+    duration: Optional[str] = None
+    objectives: Optional[list[str]] = None
+    outline: Optional[list[str]] = None
+    materials: Optional[list[str]] = None
+    assessment: Optional[str] = None
+    notes: Optional[str] = None
+    content: Optional[str] = None
+    favorite: Optional[bool] = None
 
 
 class ReviewActionRequest(BaseModel):

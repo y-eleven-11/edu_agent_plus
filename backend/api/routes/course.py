@@ -5,16 +5,18 @@ import json
 import uuid
 import io
 import logging
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from api.deps import get_current_user, get_graph
 from data.product_objects import (
+    delete_course_plan,
     get_course_plan,
     list_course_plans,
     save_course_plan,
+    update_course_plan,
 )
-from models.request import CourseDesignRequest
+from models.request import CourseDesignRequest, CoursePlanUpdateRequest
 from models.response import CourseDesignResponse
 
 logger = logging.getLogger(__name__)
@@ -288,9 +290,21 @@ async def course_design(
 
 
 @router.get("/history")
-async def course_history(user: dict = Depends(get_current_user)):
+async def course_history(
+    keyword: str | None = Query(default=None),
+    subject: str | None = Query(default=None),
+    favorite: int | None = Query(default=None),
+    user: dict = Depends(get_current_user),
+):
     """课程方案历史列表。"""
-    return {"items": await list_course_plans(user["user_id"])}
+    return {
+        "items": await list_course_plans(
+            user["user_id"],
+            keyword=keyword,
+            subject=subject,
+            favorite=favorite,
+        )
+    }
 
 
 @router.get("/history/{course_plan_id}")
@@ -303,3 +317,43 @@ async def course_history_detail(
     if not item:
         raise HTTPException(status_code=404, detail="课程方案不存在")
     return item
+
+
+@router.put("/history/{course_plan_id}")
+async def course_history_update(
+    course_plan_id: str,
+    req: CoursePlanUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """编辑并保存课程方案。"""
+    item = await update_course_plan(
+        user["user_id"],
+        course_plan_id,
+        title=req.title,
+        subject=req.subject,
+        topic=req.topic,
+        target_audience=req.target_audience,
+        duration=req.duration,
+        objectives=req.objectives,
+        outline=req.outline,
+        materials=req.materials,
+        assessment=req.assessment,
+        notes=req.notes,
+        content=req.content,
+        favorite=req.favorite,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="课程方案不存在")
+    return item
+
+
+@router.delete("/history/{course_plan_id}")
+async def course_history_delete(
+    course_plan_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """删除课程方案。"""
+    deleted = await delete_course_plan(user["user_id"], course_plan_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="课程方案不存在")
+    return {"ok": True}
